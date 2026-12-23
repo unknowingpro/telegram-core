@@ -3,232 +3,276 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\TelegramApiException;
 
 /**
- * Stories controller — story posting and management
- * Mirrors Telegram Bot API story methods
+ * Stories controller — postStory, editStory, deleteStory, repostStory (Bot API 10.5).
+ * Stories are posted on behalf of a business account connected to the calling bot.
  */
-class StoriesController extends BaseController
+class StoriesController extends BotApiController
 {
-    /**
-     * postStory — Post a story
-     */
-    public function postStory(Request $request, string $token): Response
+    private const ACTIVE_PERIODS = [21600, 43200, 86400, 172800]; // 6h, 12h, 24h, 48h
+
+    /** postStory — create a story for the business account owner; returns Story. */
+    public function postStory(Request $request, string $token = ''): Response
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $chatId = $this->input($request, 'chat_id', $userId);
-            $expireInSec = $this->intInput($request, 'expire_in_sec', 86400);
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_manage_stories');
 
-            // Handle file upload or string file_id for media
-            $mediaFileId = $this->resolveFileUpload($request, 'media', $userId);
-            if ($mediaFileId === null) {
-                $mediaFileId = $this->required($request, 'media');
-            }
+        $content = $this->storyContent($request, $this->botUserId($request));
+        $activePeriod = (int) $this->intParam($request, 'active_period');
+        if (!in_array($activePeriod, self::ACTIVE_PERIODS, true)) {
+            throw TelegramApiException::badRequest('active_period must be one of 21600, 43200, 86400, or 172800');
+        }
+        $caption = $this->storyCaption($request);
+        $areas = $request->has('areas') ? $this->arrayParam($request, 'areas') : null;
+        $postToPage = $this->boolParam($request, 'post_to_chat_page');
+        $protect = $this->boolParam($request, 'protect_content');
 
-            $storyId = $this->db->table('stories')->insert([
-                'user_id' => $userId,
-                'chat_id' => $chatId,
-                'media_file_id' => $mediaFileId,
-                'caption' => $this->input($request, 'caption'),
-                'entities' => $this->input($request, 'entities'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'is_pinned' => $this->boolInput($request, 'is_pinned'),
-                'expire_date' => date('Y-m-d H:i:s', time() + $expireInSec),
-            ]);
+        $chatId = (int) $biz['user_id'];
+        $storyId = $this->nextStoryId($chatId);
+        $now = time();
 
-            return $this->ok([
-                'id' => (int) $storyId,
-                'date' => time(),
-                'expire_date' => time() + $expireInSec,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $this->db->table('stories')->insert([
+            'story_id' => $storyId,
+            'chat_id' => $chatId,
+            'business_connection_id' => $biz['business_connection_id'],
+            'content' => json_encode($content, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'active_period' => $activePeriod,
+            'areas' => $areas !== null ? json_encode($areas, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+            'caption' => $caption['caption'],
+            'parse_mode' => $caption['parse_mode'],
+            'caption_entities' => $caption['caption_entities'] !== null
+                ? json_encode($caption['caption_entities'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+                : null,
+            'date' => $now,
+            'expire_date' => $now + $activePeriod,
+            'posted_at' => $now,
+            'is_deleted' => 0,
+            'extra' => json_encode(['post_to_chat_page' => $postToPage, 'protect_content' => $protect], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'created_at' => now(),
+        ]);
+
+        return $this->ok($this->storyObject($biz, $storyId));
+    }
+
+    /** editStory — replace content/caption/areas of an existing story; returns Story. */
+    public function editStory(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_manage_stories');
+
+        $storyId = (int) $this->intParam($request, 'story_id');
+        $story = $this->findStory($biz, $storyId);
+
+        $content = $this->storyContent($request, $this->botUserId($request));
+        $caption = $this->storyCaption($request);
+        $areas = $request->has('areas') ? $this->arrayParam($request, 'areas') : json_decode_array($story['areas'] ?? null, []);
+
+        $this->db->table('stories')->where('id', $story['id'])->update([
+            'content' => json_encode($content, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'caption' => $caption['caption'] !== null ? $caption['caption'] : $story['caption'],
+            'parse_mode' => $caption['parse_mode'] !== null ? $caption['parse_mode'] : $story['parse_mode'],
+            'caption_entities' => $caption['caption_entities'] !== null
+                ? json_encode($caption['caption_entities'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+                : $story['caption_entities'],
+            'areas' => $areas !== [] ? json_encode($areas, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+            'edited_at' => time(),
+            'updated_at' => now(),
+        ]);
+
+        return $this->ok($this->storyObject($biz, $storyId));
+    }
+
+    /** deleteStory — soft-delete a story; returns True. */
+    public function deleteStory(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_manage_stories');
+
+        $storyId = (int) $this->intParam($request, 'story_id');
+        $story = $this->findStory($biz, $storyId);
+
+        $this->db->table('stories')->where('id', $story['id'])->update([
+            'is_deleted' => 1,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    /** repostStory — repost an existing story to the business account; returns Story. */
+    public function repostStory(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_manage_stories');
+
+        $fromChatId = (int) $this->intParam($request, 'from_chat_id');
+        $fromStoryId = (int) $this->intParam($request, 'from_story_id');
+        $activePeriod = (int) $this->intParam($request, 'active_period');
+        if (!in_array($activePeriod, self::ACTIVE_PERIODS, true)) {
+            throw TelegramApiException::badRequest('active_period must be one of 21600, 43200, 86400, or 172800');
+        }
+        $postToPage = $this->boolParam($request, 'post_to_chat_page');
+        $protect = $this->boolParam($request, 'protect_content');
+
+        $original = $this->db->table('stories')
+            ->where('chat_id', $fromChatId)
+            ->where('story_id', $fromStoryId)
+            ->where('is_deleted', 0)
+            ->first();
+        if (!$original) {
+            throw TelegramApiException::badRequest('story not found');
+        }
+
+        $chatId = (int) $biz['user_id'];
+        $storyId = $this->nextStoryId($chatId);
+        $now = time();
+
+        $this->db->table('stories')->insert([
+            'story_id' => $storyId,
+            'chat_id' => $chatId,
+            'business_connection_id' => $biz['business_connection_id'],
+            'content' => $original['content'],
+            'active_period' => $activePeriod,
+            'areas' => $original['areas'],
+            'from_chat_id' => $fromChatId,
+            'from_story_id' => $fromStoryId,
+            'date' => $now,
+            'expire_date' => $now + $activePeriod,
+            'posted_at' => $now,
+            'is_deleted' => 0,
+            'extra' => json_encode(['post_to_chat_page' => $postToPage, 'protect_content' => $protect], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'created_at' => now(),
+        ]);
+
+        return $this->ok($this->storyObject($biz, $storyId));
+    }
+
+    // ------------------------------------------------------------------
+
+    private function business(Request $request): array
+    {
+        $connectionId = (string) $this->strParam($request, 'business_connection_id');
+        $biz = $this->db->table('business_accounts')->where('business_connection_id', $connectionId)->first();
+        if (!$biz || (int) $biz['bot_id'] !== $this->botUserId($request)) {
+            throw TelegramApiException::badRequest('BusinessConnection not found');
+        }
+        return $biz;
+    }
+
+    private function requireRight(array $biz, string $right): void
+    {
+        $rights = json_decode_array($biz['rights'] ?? null, []);
+        if (array_key_exists($right, $rights) && !$rights[$right]) {
+            throw TelegramApiException::forbidden('not enough rights to perform this action');
         }
     }
 
-    /**
-     * editStory — Edit a story
-     */
-    public function editStory(Request $request, string $token): Response
+    private function findStory(array $biz, int $storyId): array
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $storyId = $this->required($request, 'story_id');
-
-            $story = $this->db->table('stories')
-                ->where('id', $storyId)
-                ->where('user_id', $userId)
-                ->first();
-
-            if (!$story) {
-                return $this->error('Story not found', 404);
-            }
-
-            $updates = [];
-            if ($this->input($request, 'caption') !== null) {
-                $updates['caption'] = $this->input($request, 'caption');
-            }
-            if ($this->input($request, 'media') !== null) {
-                $newMedia = $this->resolveFileUpload($request, 'media', $userId);
-                $updates['media_file_id'] = $newMedia ?? $this->input($request, 'media');
-            }
-            if ($this->input($request, 'entities') !== null) {
-                $updates['entities'] = $this->input($request, 'entities');
-            }
-            if ($this->input($request, 'parse_mode') !== null) {
-                $updates['parse_mode'] = $this->input($request, 'parse_mode');
-            }
-            if ($this->input($request, 'is_pinned') !== null) {
-                $updates['is_pinned'] = $this->boolInput($request, 'is_pinned');
-            }
-
-            if (!empty($updates)) {
-                $this->db->table('stories')
-                    ->where('id', $storyId)
-                    ->update($updates);
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $story = $this->db->table('stories')
+            ->where('chat_id', (int) $biz['user_id'])
+            ->where('story_id', $storyId)
+            ->where('is_deleted', 0)
+            ->first();
+        if (!$story) {
+            throw TelegramApiException::badRequest('story not found');
         }
+        return $story;
+    }
+
+    private function nextStoryId(int $chatId): int
+    {
+        $max = (int) ($this->db->rawFetch('SELECT COALESCE(MAX(story_id), 0) AS m FROM stories WHERE chat_id = ?', [$chatId])['m'] ?? 0);
+        return $max + 1;
+    }
+
+    /** Story object: chat + id (the only required/optional fields in Bot API 10.5). */
+    private function storyObject(array $biz, int $storyId): array
+    {
+        $ownerId = (int) $biz['user_id'];
+        $chat = $this->ser->findChat($ownerId);
+        if (!$chat) {
+            $owner = $this->ser->findUser($ownerId);
+            $chat = [
+                'id' => $ownerId,
+                'type' => 'private',
+                'first_name' => (string) ($owner['first_name'] ?? $biz['first_name'] ?? 'User'),
+                'last_name' => $owner['last_name'] ?? null,
+                'username' => $owner['username'] ?? $biz['username'] ?? null,
+            ];
+        }
+        return [
+            'chat' => $this->ser->chat($chat),
+            'id' => $storyId,
+        ];
     }
 
     /**
-     * deleteStory — Delete a story
+     * Validate InputStoryContent {type: photo|video, photo|video: InputFile|String, ...}
+     * and resolve attach:// uploads to stored file ids.
+     *
+     * @return array<string, mixed> Normalized content object.
      */
-    public function deleteStory(Request $request, string $token): Response
+    private function storyContent(Request $request, int $botId): array
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $storyId = $this->required($request, 'story_id');
-
-            $story = $this->db->table('stories')
-                ->where('id', $storyId)
-                ->where('user_id', $userId)
-                ->first();
-
-            if (!$story) {
-                return $this->error('Story not found', 404);
-            }
-
-            // Soft delete
-            $this->db->table('stories')
-                ->where('id', $storyId)
-                ->update(['deleted_at' => date('Y-m-d H:i:s')]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $content = $this->jsonParam($request, 'content');
+        if (!is_array($content)) {
+            throw TelegramApiException::badRequest('content is invalid');
         }
+        $type = (string) ($content['type'] ?? '');
+        if (!in_array($type, ['photo', 'video'], true)) {
+            throw TelegramApiException::badRequest('content.type must be "photo" or "video"');
+        }
+        $field = $type === 'photo' ? 'photo' : 'video';
+        $ref = $content[$field] ?? null;
+        if (!is_string($ref) || $ref === '') {
+            throw TelegramApiException::badRequest("content.{$field} is required");
+        }
+        $fileId = $ref;
+        if (str_starts_with($ref, 'attach://')) {
+            $attachField = substr($ref, 9);
+            $resolved = $this->resolveFileUpload($request, $attachField, $botId, 'story');
+            if ($resolved === null || str_starts_with($resolved, 'attach://')) {
+                throw TelegramApiException::badRequest('story media file is missing');
+            }
+            $fileId = $resolved;
+        }
+
+        $normalized = ['type' => $type, $field => $fileId];
+        if ($type === 'video') {
+            foreach (['duration', 'cover_frame_timestamp'] as $num) {
+                if (isset($content[$num]) && !is_numeric($content[$num])) {
+                    throw TelegramApiException::badRequest("content.{$num} must be a number");
+                }
+            }
+            if (isset($content['duration'])) {
+                $normalized['duration'] = (float) $content['duration'];
+            }
+            if (isset($content['cover_frame_timestamp'])) {
+                $normalized['cover_frame_timestamp'] = (float) $content['cover_frame_timestamp'];
+            }
+            $normalized['is_animation'] = !empty($content['is_animation']);
+        }
+        return $normalized;
     }
 
     /**
-     * repostStory — Repost a story from source chat
+     * @return array{caption: ?string, parse_mode: ?string, caption_entities: ?array}
      */
-    public function repostStory(Request $request, string $token): Response
+    private function storyCaption(Request $request): array
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $storyId = $this->required($request, 'story_id');
-            $chatId = $this->required($request, 'chat_id');
-
-            $original = $this->db->table('stories')
-                ->where('id', $storyId)
-                ->first();
-
-            if (!$original) {
-                return $this->error('Story not found', 404);
-            }
-
-            $newStoryId = $this->db->table('stories')->insert([
-                'user_id' => $userId,
-                'chat_id' => $chatId,
-                'media_file_id' => $original['media_file_id'],
-                'caption' => $original['caption'],
-                'entities' => $original['entities'],
-                'parse_mode' => $original['parse_mode'],
-                'is_pinned' => false,
-                'expire_date' => date('Y-m-d H:i:s', time() + 86400),
-            ]);
-
-            return $this->ok([
-                'id' => (int) $newStoryId,
-                'date' => time(),
-                'expire_date' => time() + 86400,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $caption = $this->strParam($request, 'caption');
+        if ($caption !== null && mb_strlen($caption) > 2048) {
+            throw TelegramApiException::badRequest('caption must be 0-2048 characters');
         }
-    }
-
-    /**
-     * getStoryStatistics — Get story view/reaction stats
-     */
-    public function getStoryStatistics(Request $request, string $token): Response
-    {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $storyId = $this->required($request, 'story_id');
-
-            $story = $this->db->table('stories')
-                ->where('id', $storyId)
-                ->where('user_id', $userId)
-                ->first();
-
-            if (!$story) {
-                return $this->error('Story not found', 404);
-            }
-
-            // Count reactions on stories via messages linked to this story
-            $reactionCount = $this->db->table('message_reactions')
-                ->where('message_id', $storyId)
-                ->count();
-
-            return $this->ok([
-                'views' => (int) ($story['views'] ?? 0),
-                'reactions' => (int) $reactionCount,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $parseMode = $this->strParam($request, 'parse_mode');
+        if ($parseMode !== null && !in_array($parseMode, ['HTML', 'Markdown', 'MarkdownV2'], true)) {
+            throw TelegramApiException::badRequest('parse_mode is invalid');
         }
-    }
-
-    /**
-     * getUserStories — Get stories for a user
-     */
-    public function getUserStories(Request $request, string $token): Response
-    {
-        try {
-            $userId = $this->required($request, 'user_id');
-
-            $stories = $this->db->table('stories')
-                ->where('user_id', $userId)
-                ->whereNull('deleted_at')
-                ->where('expire_date', '>', date('Y-m-d H:i:s'))
-                ->orderBy('id', 'DESC')
-                ->limit(50)
-                ->get();
-
-            $result = array_map(fn($s) => [
-                'id' => (int) $s['id'],
-                'date' => strtotime($s['created_at']),
-                'expire_date' => strtotime($s['expire_date']),
-                'caption' => $s['caption'],
-                'is_pinned' => (bool) $s['is_pinned'],
-                'media' => [
-                    'file_id' => $s['media_file_id'],
-                    'file_unique_id' => 'su_' . md5($s['media_file_id']),
-                ],
-            ], $stories);
-
-            return $this->ok(['stories' => $result]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        $entities = $request->has('caption_entities') ? $this->arrayParam($request, 'caption_entities') : null;
+        return ['caption' => $caption, 'parse_mode' => $parseMode, 'caption_entities' => $entities];
     }
 }

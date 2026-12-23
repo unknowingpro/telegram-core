@@ -3,377 +3,404 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
+use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
-use App\Services\MessageService;
+use App\Core\TelegramApiException;
 
 /**
- * Business controller — business account management
- * Mirrors Telegram Bot API business methods
+ * Business controller — manage business accounts connected to the calling bot.
+ * Every method verifies that the business connection belongs to the bot.
  */
-class BusinessController extends BaseController
+class BusinessController extends BotApiController
 {
-    /**
-     * setBusinessAccountName — Set business name
-     */
-    public function setBusinessAccountName(Request $request, string $token): Response
+    private const RIGHT_FLAGS = [
+        'can_reply', 'can_read_messages', 'can_delete_sent_messages', 'can_delete_all_messages',
+        'can_edit_name', 'can_edit_bio', 'can_edit_profile_photo', 'can_edit_username',
+        'can_change_gift_settings', 'can_view_gifts_and_stars', 'can_convert_gifts_to_stars',
+        'can_transfer_and_upgrade_gifts', 'can_transfer_stars', 'can_manage_stories',
+    ];
+
+    /** setBusinessAccountName */
+    public function setBusinessAccountName(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $name = $this->input($request, 'name', '');
-            $firstName = $this->input($request, 'first_name');
-            $lastName = $this->input($request, 'last_name');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_edit_name');
 
-            $botId = $this->getBotId($token);
-            $existing = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
+        $firstName = trim((string) $this->strParam($request, 'first_name'));
+        $lastName = $this->strParam($request, 'last_name');
+        if ($firstName === '' || mb_strlen($firstName) > 64) {
+            throw TelegramApiException::badRequest('first_name must be 1-64 characters');
+        }
+        if ($lastName !== null && mb_strlen($lastName) > 64) {
+            throw TelegramApiException::badRequest('last_name must be 0-64 characters');
+        }
+        $lastName = $lastName !== null && $lastName !== '' ? $lastName : null;
+        $fullName = trim($firstName . ' ' . ($lastName ?? ''));
 
-            if ($existing) {
-                $updates = [];
-                if ($name !== null) $updates['name'] = $name;
-                if ($firstName !== null) $updates['first_name'] = $firstName;
-                if ($lastName !== null) $updates['last_name'] = $lastName;
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update([
+            'first_name' => $firstName,
+            'last_name' => $lastName,
+            'name' => $fullName,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
 
-                $this->db->table('business_accounts')
-                    ->where('id', $businessConnectionId)
-                    ->update($updates);
+    /** setBusinessAccountUsername */
+    public function setBusinessAccountUsername(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_edit_username');
+
+        $username = $this->strParam($request, 'username');
+        if ($username !== null && $username !== '') {
+            if (!preg_match('/^[A-Za-z][A-Za-z0-9_]{3,31}$/', $username)) {
+                throw TelegramApiException::badRequest('username is invalid');
             }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * setBusinessAccountUsername — Set business username
-     */
-    public function setBusinessAccountUsername(Request $request, string $token): Response
-    {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $username = $this->required($request, 'username');
-
-            $botId = $this->getBotId($token);
-            $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->update(['username' => $username]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * setBusinessAccountBio — Set business bio
-     */
-    public function setBusinessAccountBio(Request $request, string $token): Response
-    {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $bio = $this->required($request, 'bio');
-
-            $botId = $this->getBotId($token);
-            $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->update(['bio' => $bio]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * setBusinessAccountProfilePhoto — Set business profile photo
-     */
-    public function setBusinessAccountProfilePhoto(Request $request, string $token): Response
-    {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $photo = $this->required($request, 'photo');
-
-            // Handle file upload if this is an InputFile upload
-            $botId = $this->getBotId($token);
-            $fileId = $this->resolveFileUpload($request, 'photo', $botId);
-            if ($fileId !== null) {
-                $photo = $fileId;
+            $taken = $this->db->table('business_accounts')
+                ->where('username', $username)
+                ->where('id', '!=', $biz['id'])
+                ->exists();
+            if ($taken) {
+                throw TelegramApiException::badRequest('username is already taken');
             }
-
-            $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->update(['profile_photo_file_id' => $photo]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        } else {
+            $username = null;
         }
+
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update([
+            'username' => $username,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * removeBusinessAccountProfilePhoto — Remove business profile photo
-     */
-    public function removeBusinessAccountProfilePhoto(Request $request, string $token): Response
+    /** setBusinessAccountBio */
+    public function setBusinessAccountBio(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_edit_bio');
 
-            $botId = $this->getBotId($token);
-            $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->update(['profile_photo_file_id' => null]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $bio = $this->strParam($request, 'bio');
+        if ($bio !== null && mb_strlen($bio) > 140) {
+            throw TelegramApiException::badRequest('bio must be 0-140 characters');
         }
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update([
+            'bio' => $bio !== null && $bio !== '' ? $bio : null,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * setBusinessAccountGiftSettings — Set business gift settings
-     */
-    public function setBusinessAccountGiftSettings(Request $request, string $token): Response
+    /** setBusinessAccountProfilePhoto */
+    public function setBusinessAccountProfilePhoto(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $showGiftButton = $this->boolInput($request, 'show_gift_button');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_edit_profile_photo');
 
-            $botId = $this->getBotId($token);
-            $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->update([
-                    'gift_settings' => json_encode([
-                        'show_gift_button' => $showGiftButton,
-                    ]),
-                ]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $photo = $this->jsonParam($request, 'photo');
+        if (!is_array($photo)) {
+            throw TelegramApiException::badRequest('photo is invalid');
         }
-    }
+        $type = (string) ($photo['type'] ?? '');
+        if (!in_array($type, ['static', 'animated'], true)) {
+            throw TelegramApiException::badRequest('photo.type must be "static" or "animated"');
+        }
+        $field = $type === 'animated' ? 'animation' : 'photo';
+        $ref = $photo[$field] ?? null;
+        if (!is_string($ref) || $ref === '') {
+            throw TelegramApiException::badRequest("photo.{$field} is required");
+        }
 
-    /**
-     * getBusinessConnection — Get business connection info
-     */
-    public function getBusinessConnection(Request $request, string $token): Response
-    {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-
-            $botId = $this->getBotId($token);
-            $biz = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
-
-            if (!$biz) {
-                return $this->error('Business connection not found', 404);
+        $botId = $this->botUserId($request);
+        $fileId = $ref;
+        if (str_starts_with($ref, 'attach://')) {
+            $attachField = substr($ref, 9);
+            $resolved = $this->resolveFileUpload($request, $attachField, $botId, 'bizphoto');
+            if ($resolved === null || str_starts_with($resolved, 'attach://')) {
+                throw TelegramApiException::badRequest('photo file is missing');
             }
-
-            return $this->ok([
-                'id' => (string) $biz['id'],
-                'user' => [
-                    'id' => (int) $biz['user_id'],
-                    'is_bot' => false,
-                    'first_name' => $biz['name'] ?? 'Business',
-                ],
-                'user_chat_id' => (int) $biz['user_id'],
-                'date' => strtotime($biz['created_at']),
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+            $fileId = $resolved;
         }
+        if ($type === 'animated' && isset($photo['main_frame_timestamp']) && !is_numeric($photo['main_frame_timestamp'])) {
+            throw TelegramApiException::badRequest('photo.main_frame_timestamp must be a number');
+        }
+        $isPublic = $this->boolParam($request, 'is_public');
+
+        $extra = json_decode_array($biz['extra'] ?? null, []);
+        $profilePhoto = [
+            'type' => $type,
+            'file_id' => $fileId,
+            'main_frame_timestamp' => $type === 'animated' && isset($photo['main_frame_timestamp']) ? (float) $photo['main_frame_timestamp'] : null,
+        ];
+        if ($isPublic) {
+            $extra['public_profile_photo'] = $profilePhoto;
+        } else {
+            $extra['profile_photo'] = $profilePhoto;
+        }
+
+        $update = [
+            'extra' => json_encode($extra, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'updated_at' => now(),
+        ];
+        if (!$isPublic) {
+            $update['profile_photo_file_id'] = $fileId;
+        }
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update($update);
+        return $this->ok(true);
     }
 
-    /**
-     * readBusinessMessage — Mark business message as read
-     */
-    public function readBusinessMessage(Request $request, string $token): Response
+    /** removeBusinessAccountProfilePhoto */
+    public function removeBusinessAccountProfilePhoto(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_edit_profile_photo');
 
-            // Validate that the business connection exists and belongs to the bot
-            $botId = $this->getBotId($token);
-            $business = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
+        $isPublic = $this->boolParam($request, 'is_public');
+        $extra = json_decode_array($biz['extra'] ?? null, []);
+        $update = ['updated_at' => now()];
 
-            if (!$business) {
-                return $this->error('Business connection not found', 404);
-            }
-
-            $this->db->table('messages')
-                ->where('id', $messageId)
-                ->where('chat_id', $chatId)
-                ->update(['views' => 1]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        if ($isPublic) {
+            unset($extra['public_profile_photo']);
+        } else {
+            unset($extra['profile_photo']);
+            $update['profile_photo_file_id'] = null;
         }
+        $update['extra'] = json_encode($extra, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update($update);
+        return $this->ok(true);
     }
 
-    /**
-     * deleteBusinessMessages — Delete business messages
-     */
-    public function deleteBusinessMessages(Request $request, string $token): Response
+    /** setBusinessAccountGiftSettings */
+    public function setBusinessAccountGiftSettings(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageIds = $this->required($request, 'message_ids');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_change_gift_settings');
 
-            if (!is_array($messageIds)) {
-                $messageIds = json_decode($messageIds, true);
-                if (!is_array($messageIds)) {
-                    throw new \InvalidArgumentException('message_ids must be an array');
-                }
+        $showGiftButton = $this->boolParam($request, 'show_gift_button');
+        $accepted = $this->arrayParam($request, 'accepted_gift_types');
+        $required = ['unlimited_gifts', 'limited_gifts', 'unique_gifts', 'premium_subscription', 'gifts_from_channels'];
+        $normalized = [];
+        foreach ($required as $key) {
+            if (!array_key_exists($key, $accepted)) {
+                throw TelegramApiException::badRequest("accepted_gift_types.{$key} is required");
             }
-
-            // Validate that the business connection exists and belongs to the bot
-            $botId = $this->getBotId($token);
-            $business = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
-
-            if (!$business) {
-                return $this->error('Business connection not found', 404);
-            }
-
-            $messageService = new MessageService();
-            $messageService->deleteMessages($chatId, $messageIds);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+            $normalized[$key] = (bool) $accepted[$key];
         }
+
+        $this->db->table('business_accounts')->where('id', $biz['id'])->update([
+            'gift_settings' => json_encode([
+                'show_gift_button' => $showGiftButton,
+                'accepted_gift_types' => $normalized,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * getBusinessAccountStarBalance — Get business star balance
-     */
-    public function getBusinessAccountStarBalance(Request $request, string $token): Response
+    /** getBusinessConnection */
+    public function getBusinessConnection(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
+        $biz = $this->business($request);
+        $owner = $this->ser->findUser((int) $biz['user_id']);
+        $user = $owner ? $this->ser->user($owner) : [
+            'id' => (int) $biz['user_id'],
+            'is_bot' => false,
+            'first_name' => (string) ($biz['first_name'] ?? $biz['name'] ?? 'Business'),
+        ];
 
-            $botId = $this->getBotId($token);
-            $biz = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
-
-            if (!$biz) {
-                return $this->error('Business connection not found', 404);
+        // BusinessBotRights flags are True-typed: include only the granted ones.
+        $rightsIn = json_decode_array($biz['rights'] ?? null, []);
+        $rights = [];
+        foreach (self::RIGHT_FLAGS as $flag) {
+            if (!empty($rightsIn[$flag])) {
+                $rights[$flag] = true;
             }
-
-            $balance = $this->db->table('star_transactions')
-                ->where('user_id', $biz['user_id'])
-                ->select('COALESCE(SUM(amount), 0) as balance')
-                ->first();
-
-            return $this->ok(['balance' => (int) ($balance['balance'] ?? 0)]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
         }
+
+        $out = [
+            'id' => (string) $biz['business_connection_id'],
+            'user' => $user,
+            'user_chat_id' => (int) $biz['user_id'],
+            'date' => (int) (strtotime((string) $biz['created_at']) ?: time()),
+            'is_enabled' => (bool) $biz['is_enabled'],
+        ];
+        if ($rights) {
+            $out['rights'] = $rights;
+        }
+        return $this->ok($out);
     }
 
-    /**
-     * transferBusinessAccountStars — Transfer stars from business
-     */
-    public function transferBusinessAccountStars(Request $request, string $token): Response
+    /** readBusinessMessage */
+    public function readBusinessMessage(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
-            $userId = $this->required($request, 'user_id');
-            $starCount = (int) $this->required($request, 'star_count');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_read_messages');
 
-            $botId = $this->getBotId($token);
-            $biz = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
+        $chatId = (int) $this->intParam($request, 'chat_id');
+        $messageId = (int) $this->intParam($request, 'message_id');
 
-            if (!$biz) {
-                return $this->error('Business connection not found', 404);
+        $member = $this->access->getMember($chatId, (int) $biz['user_id']);
+        if (!$this->access->isActiveMember($member)) {
+            throw TelegramApiException::forbidden('chat is not accessible for the business account');
+        }
+
+        $row = $this->access->messageByApiId($chatId, $messageId);
+        if (!$row) {
+            throw TelegramApiException::badRequest('message not found');
+        }
+        $this->db->table('messages')->where('id', $row['id'])->update(['views' => max(1, (int) $row['views'])]);
+        return $this->ok(true);
+    }
+
+    /** deleteBusinessMessages */
+    public function deleteBusinessMessages(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_delete_all_messages');
+
+        $messageIds = $this->arrayParam($request, 'message_ids');
+        if ($messageIds === [] || count($messageIds) > 100) {
+            throw TelegramApiException::badRequest('message_ids must contain 1-100 identifiers');
+        }
+        foreach ($messageIds as $id) {
+            if (!is_numeric($id)) {
+                throw TelegramApiException::badRequest('message_ids must be integers');
             }
+        }
 
-            // Debit from business
-            $this->db->table('star_transactions')->insert([
-                'user_id' => $biz['user_id'],
+        $chatIds = array_map(
+            static fn (array $row): int => (int) $row['chat_id'],
+            $this->db->table('chat_members')->where('user_id', $biz['user_id'])->get()
+        );
+        if ($chatIds !== []) {
+            foreach ($messageIds as $id) {
+                $this->db->table('messages')
+                    ->where('message_id', (int) $id)
+                    ->whereIn('chat_id', $chatIds)
+                    ->whereNull('deleted_at')
+                    ->update(['deleted_at' => now()]);
+            }
+        }
+        return $this->ok(true);
+    }
+
+    /** deleteBusinessAccountGift — delete a regular gift owned by the business account. */
+    public function deleteBusinessAccountGift(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_convert_gifts_to_stars');
+
+        $ownedGiftId = (string) $this->strParam($request, 'owned_gift_id');
+        $ownerId = (int) $biz['user_id'];
+        $gift = $this->db->table('user_gifts')
+            ->where('owned_gift_id', $ownedGiftId)
+            ->whereRaw('(owner_user_id = ? OR owner_chat_id = ?)', [$ownerId, $ownerId])
+            ->where('is_converted', 0)
+            ->first();
+        if (!$gift) {
+            throw TelegramApiException::badRequest('gift not found');
+        }
+        if (($gift['gift_type'] ?? 'regular') === 'unique') {
+            throw TelegramApiException::badRequest('only regular gifts can be deleted');
+        }
+
+        $this->db->table('user_gifts')->where('id', $gift['id'])->update([
+            'is_converted' => 1,
+            'is_saved' => 0,
+            'is_upgradeable' => 0,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    /** getBusinessAccountStarBalance */
+    public function getBusinessAccountStarBalance(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_view_gifts_and_stars');
+        return $this->ok(['amount' => (int) $biz['star_balance']]);
+    }
+
+    /** transferBusinessAccountStars — transfer Stars from the business account to the bot. */
+    public function transferBusinessAccountStars(Request $request, string $token = ''): Response
+    {
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_transfer_stars');
+
+        $starCount = (int) $this->intParam($request, 'star_count');
+        if ($starCount < 1 || $starCount > 10000) {
+            throw TelegramApiException::badRequest('star_count must be between 1 and 10000');
+        }
+        $botId = $this->botUserId($request);
+
+        $this->db->transaction(function (Database $db) use ($biz, $starCount, $botId): void {
+            $fresh = $db->table('business_accounts')->where('id', $biz['id'])->first();
+            if (!$fresh || (int) $fresh['star_balance'] < $starCount) {
+                throw TelegramApiException::badRequest('not enough stars on the business account');
+            }
+            $db->table('business_accounts')->where('id', $biz['id'])->increment('star_balance', -$starCount);
+            $db->table('bot_accounts')->where('user_id', $botId)->increment('star_balance', $starCount);
+            $db->table('star_transactions')->insert([
+                'user_id' => (int) $biz['user_id'],
+                'receiver_id' => $botId,
                 'amount' => -$starCount,
-                'type' => 'charge',
-                'description' => 'Star transfer to user ' . $userId,
+                'type' => 'business_transfer',
+                'source' => 'transfer_business_account_stars',
+                'description' => 'Stars transferred to bot',
+                'payload' => json_encode(['business_connection_id' => $biz['business_connection_id']], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'created_at' => now(),
             ]);
-
-            // Credit to user
-            $this->db->table('star_transactions')->insert([
-                'user_id' => $userId,
+            $db->table('star_transactions')->insert([
+                'user_id' => $botId,
+                'receiver_id' => (int) $biz['user_id'],
                 'amount' => $starCount,
-                'type' => 'purchase',
-                'description' => 'Star transfer from business ' . $businessConnectionId,
+                'type' => 'business_transfer',
+                'source' => 'transfer_business_account_stars',
+                'description' => 'Stars received from business account',
+                'payload' => json_encode(['business_connection_id' => $biz['business_connection_id']], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'created_at' => now(),
             ]);
+        });
 
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->ok(true);
     }
 
-    /**
-     * getBusinessAccountGifts — Get gifts for business
-     */
-    public function getBusinessAccountGifts(Request $request, string $token): Response
+    /** getBusinessAccountGifts — OwnedGifts of the business account owner. */
+    public function getBusinessAccountGifts(Request $request, string $token = ''): Response
     {
-        try {
-            $businessConnectionId = $this->required($request, 'business_connection_id');
+        $biz = $this->business($request);
+        $this->requireRight($biz, 'can_view_gifts_and_stars');
 
-            $botId = $this->getBotId($token);
-            $biz = $this->db->table('business_accounts')
-                ->where('id', $businessConnectionId)
-                ->where('user_id', $botId)
-                ->first();
+        $ownerId = (int) $biz['user_id'];
+        $rows = $this->db->table('user_gifts')
+            ->whereRaw('(owner_user_id = ? OR owner_chat_id = ?)', [$ownerId, $ownerId])
+            ->orderBy('id', 'DESC')
+            ->get();
 
-            if (!$biz) {
-                return $this->error('Business connection not found', 404);
-            }
+        return $this->ok(StarsController::ownedGiftsResponse($request, $rows, $this->db, $this->ser, 'business'));
+    }
 
-            $gifts = $this->db->table('user_gifts')
-                ->where('user_id', $biz['user_id'])
-                ->orderBy('id', 'DESC')
-                ->limit(50)
-                ->get();
+    // ------------------------------------------------------------------
 
-            $result = array_map(fn($g) => [
-                'id' => (string) $g['id'],
-                'gift_id' => $g['gift_id'],
-                'text' => $g['text'],
-                'emoji' => $g['emoji'],
-                'is_upgraded' => (bool) $g['is_upgraded'],
-                'can_be_transferred' => (bool) $g['can_be_transferred'],
-                'can_be_upgraded' => (bool) $g['can_be_upgraded'],
-                'date' => strtotime($g['created_at']),
-            ], $gifts);
+    /** Resolve a business connection owned by the calling bot, or fail with 400. */
+    private function business(Request $request): array
+    {
+        $connectionId = (string) $this->strParam($request, 'business_connection_id');
+        $biz = $this->db->table('business_accounts')->where('business_connection_id', $connectionId)->first();
+        if (!$biz || (int) $biz['bot_id'] !== $this->botUserId($request)) {
+            throw TelegramApiException::badRequest('BusinessConnection not found');
+        }
+        return $biz;
+    }
 
-            return $this->ok(['gifts' => $result]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+    /** Enforce a specific business bot right when the connection declares it explicitly. */
+    private function requireRight(array $biz, string $right): void
+    {
+        $rights = json_decode_array($biz['rights'] ?? null, []);
+        if (array_key_exists($right, $rights) && !$rights[$right]) {
+            throw TelegramApiException::forbidden('not enough rights to perform this action');
         }
     }
-
-    }
+}

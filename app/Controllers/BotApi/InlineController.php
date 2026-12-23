@@ -3,124 +3,182 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\TelegramApiException;
 
 /**
- * Inline controller — inline queries, web app queries
- * Mirrors Telegram Bot API inline methods exactly
+ * Inline controller — inline query answers, prepared messages/buttons, web app and widget queries.
  */
-class InlineController extends BaseController
+class InlineController extends BotApiController
 {
-    /**
-     * answerInlineQuery — Answer inline query
-     */
+    /** answerInlineQuery — stores the answer (max 50 results) and returns True. */
     public function answerInlineQuery(Request $request, string $token): Response
     {
-        try {
-            $inlineQueryId = $this->required($request, 'inline_query_id');
-            $resultsRaw = $this->required($request, 'results');
-            $results = is_string($resultsRaw) ? json_decode($resultsRaw, true) : $resultsRaw;
-            $nextOffset = $this->input($request, 'next_offset');
-            $buttonRaw = $this->input($request, 'button');
-            $button = $buttonRaw ? (is_string($buttonRaw) ? json_decode($buttonRaw, true) : $buttonRaw) : null;
-            $isPersonal = $this->boolInput($request, 'is_personal');
+        $queryId = (string) $request->input('inline_query_id');
+        $results = $this->arrayParam($request, 'results');
 
-            // Store the answered inline query for audit
-            $this->db->table('inline_queries')->insert([
-                'user_id' => $this->getBotId($token),
-                'query' => json_encode($results),
-                'offset_val' => $nextOffset,
-                'chat_type' => $this->input($request, 'chat_type'),
-            ]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        if (count($results) > 50) {
+            throw TelegramApiException::badRequest('too many results, max 50');
         }
+        foreach ($results as $result) {
+            if (!is_array($result) || empty($result['type'])) {
+                throw TelegramApiException::badRequest("can't parse results: Array of InlineQueryResult expected");
+            }
+        }
+
+        $cacheTime = (int) $this->intParam($request, 'cache_time', 300);
+        if ($cacheTime < 0) {
+            throw TelegramApiException::badRequest('cache_time must be non-negative');
+        }
+        $isPersonal = $this->boolParam($request, 'is_personal', false);
+        $nextOffset = $this->strParam($request, 'next_offset');
+        $button = $request->has('button') ? $this->jsonParam($request, 'button', null) : null;
+        $botUserId = $this->botUserId($request);
+
+        $data = [
+            'bot_id' => $botUserId,
+            'results' => json_encode($results, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'cache_time' => $cacheTime,
+            'is_personal' => $isPersonal ? 1 : 0,
+            'next_offset' => $nextOffset,
+            'button' => $button !== null ? json_encode($button, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null,
+            'answered_at' => now(),
+        ];
+
+        $existing = $this->db->table('inline_queries')->where('query_id', $queryId)->first();
+        if ($existing) {
+            $this->db->table('inline_queries')->where('id', $existing['id'])->update($data);
+        } else {
+            $data['query_id'] = $queryId;
+            $data['query'] = null;
+            $this->db->table('inline_queries')->insert($data);
+        }
+
+        return $this->ok(true);
     }
 
-    /**
-     * savePreparedInlineMessage — Save prepared inline message
-     */
+    /** savePreparedInlineMessage — Returns PreparedInlineMessage {id, expiration_date}. */
     public function savePreparedInlineMessage(Request $request, string $token): Response
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $resultRaw = $this->required($request, 'result');
-            $result = is_string($resultRaw) ? json_decode($resultRaw, true) : $resultRaw;
-
-            $id = 'prepared_' . bin2hex(random_bytes(8));
-
-            $this->db->table('inline_queries')->insert([
-                'user_id' => $userId,
-                'query' => json_encode(['type' => 'prepared_inline', 'result' => $result, 'prepared_id' => $id]),
-                'offset_val' => $this->input($request, 'allow_user_chats'),
-                'chat_type' => 'prepared',
-            ]);
-
-            return $this->ok(['id' => $id]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $userId = (int) $this->intParam($request, 'user_id');
+        if (!$this->ser->findUser($userId)) {
+            throw TelegramApiException::badRequest('user not found');
         }
+        $result = $this->jsonParam($request, 'result');
+        if (!is_array($result) || empty($result['type'])) {
+            throw TelegramApiException::badRequest("can't parse result: InlineQueryResult expected");
+        }
+
+        $id = 'prep_' . bin2hex(random_bytes(12));
+        $expirationDate = time() + 86400;
+
+        $payload = [
+            'result' => $result,
+            'allow_user_chats' => $this->boolParam($request, 'allow_user_chats', false),
+            'allow_bot_chats' => $this->boolParam($request, 'allow_bot_chats', false),
+            'allow_group_chats' => $this->boolParam($request, 'allow_group_chats', false),
+            'allow_channel_chats' => $this->boolParam($request, 'allow_channel_chats', false),
+            'expiration_date' => $expirationDate,
+        ];
+
+        $this->db->table('inline_queries')->insert([
+            'query_id' => $id,
+            'bot_id' => $this->botUserId($request),
+            'user_id' => $userId,
+            'query' => 'prepared_inline',
+            'chat_type' => 'prepared',
+            'results' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'created_at' => now(),
+        ]);
+
+        return $this->ok([
+            'id' => $id,
+            'expiration_date' => $expirationDate,
+        ]);
     }
 
-    /**
-     * savePreparedKeyboardButton — Save prepared keyboard button
-     */
+    /** savePreparedKeyboardButton — Returns PreparedKeyboardButton {id}. */
     public function savePreparedKeyboardButton(Request $request, string $token): Response
     {
-        try {
-            $userId = $this->required($request, 'user_id');
-            $buttonRaw = $this->required($request, 'keyboard_button');
-            $button = is_string($buttonRaw) ? json_decode($buttonRaw, true) : $buttonRaw;
-            if (!is_array($button)) {
-                throw new \InvalidArgumentException('keyboard_button must be a valid JSON object');
-            }
-
-            $id = 'keyboard_' . bin2hex(random_bytes(8));
-
-            $this->db->table('inline_queries')->insert([
-                'user_id' => $userId,
-                'query' => json_encode([
-                    'type' => 'prepared_keyboard',
-                    'button' => $button,
-                    'prepared_id' => $id,
-                    'request_id' => $this->input($request, 'request_id'),
-                    'request_data' => $this->input($request, 'request_data'),
-                ]),
-                'chat_type' => 'prepared_keyboard',
-            ]);
-
-            return $this->ok(['id' => $id]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $userId = (int) $this->intParam($request, 'user_id');
+        if (!$this->ser->findUser($userId)) {
+            throw TelegramApiException::badRequest('user not found');
         }
+        $button = $this->jsonParam($request, 'button');
+        if (!is_array($button) || empty($button['text'])) {
+            throw TelegramApiException::badRequest("can't parse button: KeyboardButton expected");
+        }
+        $hasRequestField = isset($button['request_users']) || isset($button['request_chat']) || isset($button['request_managed_bot']);
+        if (!$hasRequestField) {
+            throw TelegramApiException::badRequest('button must request users, a chat, or a managed bot');
+        }
+
+        $id = 'kbd_' . bin2hex(random_bytes(12));
+
+        $this->db->table('inline_queries')->insert([
+            'query_id' => $id,
+            'bot_id' => $this->botUserId($request),
+            'user_id' => $userId,
+            'query' => 'prepared_keyboard',
+            'chat_type' => 'prepared_keyboard',
+            'results' => json_encode(['button' => $button], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'created_at' => now(),
+        ]);
+
+        return $this->ok(['id' => $id]);
     }
 
-    /**
-     * answerWebAppQuery — Answer web app query
-     */
+    /** answerWebAppQuery — Returns SentWebAppMessage {inline_message_id}. */
     public function answerWebAppQuery(Request $request, string $token): Response
     {
-        try {
-            $webAppQueryId = $this->required($request, 'web_app_query_id');
-            $resultRaw = $this->required($request, 'result');
-            $result = is_string($resultRaw) ? json_decode($resultRaw, true) : $resultRaw;
-
-            $id = 'webapp_' . md5($webAppQueryId . time());
-
-            $this->db->table('inline_queries')->insert([
-                'user_id' => $this->getBotId($token),
-                'query' => json_encode(['type' => 'webapp_query', 'result' => $result, 'web_app_query_id' => $webAppQueryId]),
-                'chat_type' => 'webapp',
-            ]);
-
-            return $this->ok(['id' => $id]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $webAppQueryId = (string) $request->input('web_app_query_id');
+        $result = $this->jsonParam($request, 'result');
+        if (!is_array($result) || empty($result['type'])) {
+            throw TelegramApiException::badRequest("can't parse result: InlineQueryResult expected");
         }
+
+        $inlineMessageId = 'im_' . bin2hex(random_bytes(12));
+        $botUserId = $this->botUserId($request);
+
+        $existing = $this->db->table('web_app_queries')->where('query_id', $webAppQueryId)->first();
+        $data = [
+            'bot_id' => $botUserId,
+            'result' => json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'inline_message_id' => $inlineMessageId,
+        ];
+        if ($existing) {
+            $this->db->table('web_app_queries')->where('id', $existing['id'])->update($data);
+        } else {
+            $data['query_id'] = $webAppQueryId;
+            $data['created_at'] = now();
+            $this->db->table('web_app_queries')->insert($data);
+        }
+
+        return $this->ok(['inline_message_id' => $inlineMessageId]);
     }
 
+    /** answerWidgetQuery (Bot API 10.5) — data is delivered to the widget that sent the query. */
+    public function answerWidgetQuery(Request $request, string $token): Response
+    {
+        $widgetQueryId = (string) $request->input('widget_query_id');
+        $data = null;
+        if ($request->has('data')) {
+            $data = (string) $request->input('data');
+            if (strlen($data) > 1024) {
+                throw TelegramApiException::badRequest('data is too long');
+            }
+        }
+
+        $row = $this->db->table('widget_queries')->where('query_id', $widgetQueryId)->first();
+        if ($row) {
+            $this->db->table('widget_queries')->where('id', $row['id'])->update([
+                'answered' => 1,
+                'answer' => json_encode(['data' => $data], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'answered_at' => now(),
+            ]);
+        }
+
+        return $this->ok(true);
     }
+}
