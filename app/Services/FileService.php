@@ -23,7 +23,7 @@ class FileService
     private const SAFE_EXTENSIONS = [
         'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'mp4', 'webm', 'mov', 'mkv', 'avi',
         'mp3', 'ogg', 'opus', 'wav', 'flac', 'aac', 'm4a', 'tgs', 'pdf', 'zip', 'rar', '7z', 'tar', 'gz', 'txt',
-        'csv', 'json', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'psd', 'ai', 'eps', 'ico', 'webp', 'webp',
+        'csv', 'json', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'psd', 'ai', 'eps', 'ico',
     ];
 
     public function __construct()
@@ -40,14 +40,6 @@ class FileService
         return $this->uploadDir;
     }
 
-    /**
-     * Store an uploaded file from multipart form data.
-     *
-     * @param array $file $_FILES-style entry
-     * @param int|string $userId uploader (bot user id or human user id)
-     * @param string|null $fileIdPrefix optional prefix for the generated file_id
-     * @param int|null $ownerBotId bot that owns the file (for access checks)
-     */
     /**
      * Validate an uploaded file entry without storing it and return its detected MIME type.
      */
@@ -85,6 +77,14 @@ class FileService
         return $tmpName;
     }
 
+    /**
+     * Store an uploaded file from multipart form data.
+     *
+     * @param array $file $_FILES-style entry
+     * @param int|string $userId uploader (bot user id or human user id)
+     * @param string|null $fileIdPrefix optional prefix for the generated file_id
+     * @param int|null $ownerBotId bot that owns the file (for access checks)
+     */
     public function storeUpload(array $file, int|string $userId, ?string $fileIdPrefix = null, ?int $ownerBotId = null): array
     {
         $tmpName = $this->validateUploadEntry($file);
@@ -281,7 +281,7 @@ class FileService
     private function mediaTypeFromMime(string $mimeType): string
     {
         return match (true) {
-            str_starts_with($mimeType, 'image/') => 'photo',
+            str_starts_with($mimeType, 'image/') && $mimeType !== 'image/svg+xml' => 'photo',
             str_starts_with($mimeType, 'video/') => 'video',
             str_starts_with($mimeType, 'audio/') => 'audio',
             default => 'document',

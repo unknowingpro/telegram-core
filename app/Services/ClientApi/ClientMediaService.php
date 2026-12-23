@@ -52,6 +52,9 @@ class ClientMediaService
     public function upload(Request $request, int $userId): array
     {
         $rawType = $request->input('type');
+        if ($rawType !== null && $rawType !== '' && !is_string($rawType)) {
+            throw TelegramApiException::badRequest('invalid media type');
+        }
         $type = is_string($rawType) ? strtolower(trim($rawType)) : '';
         if ($type !== '' && !in_array($type, self::MEDIA_TYPES, true)) {
             throw TelegramApiException::badRequest('invalid media type');
@@ -71,15 +74,7 @@ class ClientMediaService
                 default => 'document',
             };
         }
-        if (!$this->isMimeCompatible($type, $mime)) {
-            throw TelegramApiException::badRequest('wrong file type for ' . $type);
-        }
-        $this->assertUploadQuota($userId, $file);
-        $stored = $this->files->storeUpload($file, $userId, self::PREFIXES[$type]);
-        $media = $this->files->findByFileId((string) $stored['file_id']);
-        if (!$media) {
-            throw TelegramApiException::badRequest('failed to upload file');
-        }
+        $media = $this->storeUploadedFile($file, $userId, $type, $mime);
 
         return [
             'file_id' => (string) $media['file_id'],
@@ -108,16 +103,7 @@ class ClientMediaService
         $file = $this->uploadedFile($request, $type);
         if ($file !== null) {
             $mime = $this->files->inspectUpload($file);
-            if (!$this->isMimeCompatible($type, $mime)) {
-                throw TelegramApiException::badRequest('wrong file type for ' . $type);
-            }
-            $this->assertUploadQuota($userId, $file);
-            $stored = $this->files->storeUpload($file, $userId, self::PREFIXES[$type]);
-            $media = $this->files->findByFileId((string) $stored['file_id']);
-            if (!$media) {
-                throw TelegramApiException::badRequest('failed to upload file');
-            }
-            return $media;
+            return $this->storeUploadedFile($file, $userId, $type, $mime);
         }
 
         $raw = $request->input('file_id');
@@ -187,6 +173,21 @@ class ClientMediaService
             $payload['has_media_spoiler'] = true;
         }
         return $payload;
+    }
+
+    /** Validate type, quota and store a checked upload; returns the media row. */
+    private function storeUploadedFile(array $file, int $userId, string $type, string $mime): array
+    {
+        if (!$this->isMimeCompatible($type, $mime)) {
+            throw TelegramApiException::badRequest('wrong file type for ' . $type);
+        }
+        $this->assertUploadQuota($userId, $file);
+        $stored = $this->files->storeUpload($file, $userId, self::PREFIXES[$type]);
+        $media = $this->files->findByFileId((string) $stored['file_id']);
+        if (!$media) {
+            throw TelegramApiException::badRequest('failed to upload file');
+        }
+        return $media;
     }
 
     /** Uploaded file entry for the "file" field or the type-named field, or null. */

@@ -117,6 +117,9 @@ abstract class ClientApiController extends BaseController
             return null;
         }
         $value = $request->input($key);
+        if ($value === null || $value === '') {
+            return null; // absent value, empty form field or explicit JSON null behaves like an omitted field
+        }
         if (is_string($value)) {
             $decoded = json_decode($value, true);
             if (json_last_error() !== JSON_ERROR_NONE) {

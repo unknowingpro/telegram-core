@@ -140,17 +140,20 @@ class MessageController extends ClientApiController
         if ($raw === null || $raw === '') {
             $raw = $request->input('media_type');
         }
+        if ($raw !== null && $raw !== '' && !is_string($raw)) {
+            throw TelegramApiException::badRequest('invalid media type');
+        }
         $type = is_string($raw) ? strtolower(trim($raw)) : '';
         $fileIdIn = $request->input('file_id');
         $mediaIn = $request->input('media');
 
-        $hasMedia = $type !== ''
-            || $request->file('file') !== null
+        $hasMedia = ($raw !== null && $raw !== '')
+            || $this->hasUploadedFile($request, 'file')
             || ($fileIdIn !== null && $fileIdIn !== '')
             || ($mediaIn !== null && $mediaIn !== '');
         if (!$hasMedia) {
             foreach (ClientMediaService::MEDIA_TYPES as $candidate) {
-                if ($request->file($candidate) !== null) {
+                if ($this->hasUploadedFile($request, $candidate)) {
                     $hasMedia = true;
                     if ($type === '') {
                         $type = $candidate;
@@ -171,6 +174,13 @@ class MessageController extends ClientApiController
         return $type;
     }
 
+    /** True when the request carries an actual upload in $field (not an empty file input). */
+    private function hasUploadedFile(Request $request, string $field): bool
+    {
+        $file = $request->file($field);
+        return $file !== null && (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE;
+    }
+
     private function storeMedia(Request $request, int $chatId, int $uid, string $type): Response
     {
         $captionEntities = null;
@@ -187,8 +197,11 @@ class MessageController extends ClientApiController
             if ($entitiesRaw !== null) {
                 $captionEntities = $this->sanitizeEntities($entitiesRaw, $caption);
             }
-        } elseif ($request->has('caption_entities')) {
-            throw TelegramApiException::badRequest('caption_entities require a caption');
+        } else {
+            $entitiesRaw = $this->jsonArrayInput($request, 'caption_entities');
+            if ($entitiesRaw !== null && $entitiesRaw !== []) {
+                throw TelegramApiException::badRequest('caption_entities require a caption');
+            }
         }
 
         // Validate message metadata before resolving the media so a rejected send never stores an upload.

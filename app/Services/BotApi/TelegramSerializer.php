@@ -856,5 +856,4 @@ class TelegramSerializer
 
         return $out;
     }
-
 }

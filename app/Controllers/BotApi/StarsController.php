@@ -139,7 +139,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok((new OwnedGiftsService($this->db))->build($request, $rows, $this->ser));
+        return $this->ok((new OwnedGiftsService($this->db, $this->ser))->build($request, $rows));
     }
 
     /** getUserGifts — gifts owned by a user. */
@@ -155,7 +155,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok((new OwnedGiftsService($this->db))->build($request, $rows, $this->ser));
+        return $this->ok((new OwnedGiftsService($this->db, $this->ser))->build($request, $rows));
     }
 
     /** convertGiftToStars — convert a regular business gift into Stars on the business balance. */

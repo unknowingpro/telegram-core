@@ -15,17 +15,19 @@ use App\Core\TelegramApiException;
 class OwnedGiftsService
 {
     private Database $db;
+    private TelegramSerializer $ser;
 
-    public function __construct(?Database $db = null)
+    public function __construct(?Database $db = null, ?TelegramSerializer $ser = null)
     {
         $this->db = $db ?? Database::getInstance();
+        $this->ser = $ser ?? new TelegramSerializer($this->db);
     }
 
     /**
      * @param array<int, array<string, mixed>> $rows user_gifts rows
      * @return array<string, mixed>
      */
-    public function build(Request $request, array $rows, TelegramSerializer $ser): array
+    public function build(Request $request, array $rows): array
     {
         $flag = static function (Request $r, string $key): bool {
             $value = $r->input($key, false);
@@ -101,7 +103,8 @@ class OwnedGiftsService
             });
         }
 
-        $offset = max(0, (int) ($request->input('offset', '') !== '' ? $request->input('offset', 0) : 0));
+        $offsetRaw = $request->input('offset', '');
+        $offset = max(0, (int) ($offsetRaw !== null && $offsetRaw !== '' ? $offsetRaw : 0));
         $limit = $request->input('limit');
         $limit = $limit === null || $limit === '' ? 100 : (int) $limit;
         if ($limit < 1 || $limit > 100) {
@@ -111,7 +114,7 @@ class OwnedGiftsService
         $total = count($filtered);
         $slice = array_slice($filtered, $offset, $limit);
         $gifts = array_map(
-            static fn (array $item): array => $ser->ownedGift($item['row'], $item['meta']),
+            fn (array $item): array => $this->ser->ownedGift($item['row'], $item['meta']),
             $slice
         );
 
