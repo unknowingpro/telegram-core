@@ -20,9 +20,10 @@ class SessionModel extends BaseModel
     {
         $token = generate_token(32);
 
+        // Store only a SHA-256 hash of the session token; a database read cannot reuse live sessions.
         $this->create([
             'user_id' => $userId,
-            'token' => $token,
+            'token' => self::hashToken($token),
             'ip_address' => $ip,
             'user_agent' => $userAgent,
             'expires_at' => date('Y-m-d H:i:s', time() + (int) env('JWT_EXPIRY', 86400)),
@@ -37,7 +38,7 @@ class SessionModel extends BaseModel
     public function findValid(string $token): ?array
     {
         return $this->db->table($this->table)
-            ->where('token', $token)
+            ->where('token', self::hashToken($token))
             ->where('expires_at', '>', now())
             ->first();
     }
@@ -48,8 +49,13 @@ class SessionModel extends BaseModel
     public function deleteByToken(string $token): int
     {
         return $this->db->table($this->table)
-            ->where('token', $token)
+            ->where('token', self::hashToken($token))
             ->delete();
+    }
+
+    private static function hashToken(string $token): string
+    {
+        return hash('sha256', $token);
     }
 
     /**
