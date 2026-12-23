@@ -4,80 +4,117 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Core\Database;
+use App\Core\TelegramApiException;
 
 /**
- * File service — handles file upload, storage, and serving
- * Mirrors Telegram's file handling (getFile, file links)
+ * File service — stores uploads in a sharded upload directory, records media rows
+ * and streams files safely. Mirrors Telegram file handling (getFile, /file/bot<token>/<path>).
  */
 class FileService
 {
     private Database $db;
     private string $uploadDir;
+    private int $maxBytes;
+
+    /** Extensions that must never be stored/served with an active content type. */
+    private const BLOCKED_EXTENSIONS = ['php', 'phtml', 'phar', 'svg', 'html', 'htm', 'xhtml', 'css', 'js', 'mjs', 'xml', 'swf'];
+
+    /** Safe extensions kept for convenience; any other document is stored without extension. */
+    private const SAFE_EXTENSIONS = [
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'mp4', 'webm', 'mov', 'mkv', 'avi',
+        'mp3', 'ogg', 'opus', 'wav', 'flac', 'aac', 'm4a', 'tgs', 'pdf', 'zip', 'rar', '7z', 'tar', 'gz', 'txt',
+        'csv', 'json', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'psd', 'ai', 'eps', 'ico', 'webp', 'webp',
+    ];
 
     public function __construct()
     {
         $this->db = Database::getInstance();
-        $this->uploadDir = BASE_PATH . '/storage/uploads';
-        $this->ensureDirectories();
+        $configured = (string) env('UPLOAD_DIR', 'storage/uploads');
+        $this->uploadDir = str_starts_with($configured, '/') ? $configured : BASE_PATH . '/' . trim($configured, '/');
+        $this->maxBytes = (int) env('MAX_UPLOAD_BYTES', 50 * 1024 * 1024);
+        $this->ensureUploadDir();
+    }
+
+    public function uploadDir(): string
+    {
+        return $this->uploadDir;
     }
 
     /**
-     * Store an uploaded file from multipart form data
+     * Store an uploaded file from multipart form data.
+     *
+     * @param array $file $_FILES-style entry
+     * @param int|string $userId uploader (bot user id or human user id)
+     * @param string|null $fileIdPrefix optional prefix for the generated file_id
+     * @param int|null $ownerBotId bot that owns the file (for access checks)
      */
-    public function storeUpload(array $file, int|string $userId, ?string $fileId = null): array
+    public function storeUpload(array $file, int|string $userId, ?string $fileIdPrefix = null, ?int $ownerBotId = null): array
     {
-        if ($file['error'] !== UPLOAD_ERR_OK) {
-            throw new \RuntimeException('Upload failed with error code: ' . $file['error']);
+        $error = $file['error'] ?? UPLOAD_ERR_NO_FILE;
+        if ($error !== UPLOAD_ERR_OK) {
+            $message = match ((int) $error) {
+                UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => 'file is too big',
+                UPLOAD_ERR_NO_FILE => 'file is empty',
+                default => 'failed to upload file',
+            };
+            throw TelegramApiException::badRequest($message);
         }
 
-        // Generate unique file identifiers
-        $fileId = $fileId ?? 'file_' . bin2hex(random_bytes(16));
-        $fileUniqueId = 'fu_' . bin2hex(random_bytes(12));
+        $tmpName = (string) ($file['tmp_name'] ?? '');
+        if ($tmpName === '' || !is_file($tmpName)) {
+            throw TelegramApiException::badRequest('failed to upload file');
+        }
+        $size = (int) filesize($tmpName);
+        if ($size <= 0) {
+            throw TelegramApiException::badRequest('file is empty');
+        }
+        if ($size > $this->maxBytes) {
+            throw TelegramApiException::badRequest('file is too big');
+        }
 
-        // Determine storage path
-        $ext = $this->getExtension($file['name']);
-        $storageName = $fileUniqueId . ($ext ? '.' . $ext : '');
+        $originalName = (string) ($file['name'] ?? 'file');
+        [$mimeType, $width, $height] = $this->inspectFile($tmpName);
+        $ext = $this->safeExtension($originalName, $mimeType);
+
+        $prefix = $fileIdPrefix !== null && $fileIdPrefix !== '' ? rtrim($fileIdPrefix, '_') . '_' : 'file_';
+        $fileId = $prefix . bin2hex(random_bytes(16));
+        $fileUniqueId = 'fu_' . bin2hex(random_bytes(12));
+        $storageName = $fileUniqueId . ($ext !== '' ? '.' . $ext : '');
         $relativePath = $this->getStoragePath($storageName);
         $absolutePath = $this->uploadDir . '/' . $relativePath;
 
-        // Ensure subdirectory exists
         $dir = dirname($absolutePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new \RuntimeException('Failed to create upload directory');
         }
 
-        // Move uploaded file
-        if (!move_uploaded_file($file['tmp_name'], $absolutePath)) {
+        $moved = is_uploaded_file($tmpName) ? move_uploaded_file($tmpName, $absolutePath) : copy($tmpName, $absolutePath);
+        if (!$moved) {
             throw new \RuntimeException('Failed to store uploaded file');
         }
+        @chmod($absolutePath, 0644);
 
-        // Detect MIME type
-        $mimeType = $file['type'] ?: mime_content_type($absolutePath);
-        $fileSize = filesize($absolutePath);
-
-        // Get image dimensions if applicable
-        $width = null;
-        $height = null;
-        if (str_starts_with($mimeType, 'image/')) {
-            [$width, $height] = getimagesize($absolutePath) ?: [null, null];
-        }
-
-        // Register in media table
+        $mediaType = $this->mediaTypeFromMime($mimeType);
         $this->db->table('media')->insert([
-            'user_id' => $userId,
+            'owner_bot_id' => $ownerBotId,
+            'user_id' => (int) $userId,
             'file_id' => $fileId,
             'file_unique_id' => $fileUniqueId,
+            'media_type' => $mediaType,
             'file_path' => $relativePath,
-            'file_size' => $fileSize,
+            'file_name' => mb_substr($originalName, 0, 255),
+            'file_size' => $size,
             'mime_type' => $mimeType,
             'width' => $width,
             'height' => $height,
+            'created_at' => now(),
         ]);
 
         return [
+            'media_id' => (int) $this->db->rawFetch('SELECT id FROM media WHERE file_id = ?', [$fileId])['id'],
             'file_id' => $fileId,
             'file_unique_id' => $fileUniqueId,
-            'file_size' => $fileSize,
+            'file_size' => $size,
             'file_path' => $relativePath,
             'mime_type' => $mimeType,
             'width' => $width,
@@ -85,150 +122,165 @@ class FileService
         ];
     }
 
-    /**
-     * Store a file from a URL (download remote file)
-     */
-    public function storeFromUrl(string $url, int|string $userId): array
+    /** Find a media row by file_id. */
+    public function findByFileId(string $fileId): ?array
     {
-        $fileId = 'file_' . bin2hex(random_bytes(16));
-        $fileUniqueId = 'fu_' . bin2hex(random_bytes(12));
-
-        // Download file
-        $content = @file_get_contents($url);
-        if ($content === false) {
-            throw new \RuntimeException('Failed to download file from URL');
-        }
-
-        // Determine extension from URL
-        $parsed = parse_url($url, PHP_URL_PATH);
-        $ext = pathinfo($parsed, PATHINFO_EXTENSION);
-        $storageName = $fileUniqueId . ($ext ? '.' . $ext : '');
-        $relativePath = $this->getStoragePath($storageName);
-        $absolutePath = $this->uploadDir . '/' . $relativePath;
-
-        $dir = dirname($absolutePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        file_put_contents($absolutePath, $content);
-
-        $mimeType = mime_content_type($absolutePath);
-        $fileSize = filesize($absolutePath);
-
-        // Image dimensions
-        $width = null;
-        $height = null;
-        if (str_starts_with($mimeType, 'image/')) {
-            [$width, $height] = getimagesize($absolutePath) ?: [null, null];
-        }
-
-        $this->db->table('media')->insert([
-            'user_id' => $userId,
-            'file_id' => $fileId,
-            'file_unique_id' => $fileUniqueId,
-            'file_path' => $relativePath,
-            'file_size' => $fileSize,
-            'mime_type' => $mimeType,
-            'width' => $width,
-            'height' => $height,
-        ]);
-
-        return [
-            'file_id' => $fileId,
-            'file_unique_id' => $fileUniqueId,
-            'file_size' => $fileSize,
-            'file_path' => $relativePath,
-            'mime_type' => $mimeType,
-        ];
+        return $this->db->table('media')->where('file_id', $fileId)->first();
     }
 
     /**
-     * Get the full HTTP URL to download a file by file_id
+     * Full HTTP URL for downloading a file by file_id (Telegram getFile format).
      */
     public function getFileUrl(string $fileId, string $token): ?string
     {
-        $media = $this->db->table('media')
-            ->where('file_id', $fileId)
-            ->first();
-
-        if (!$media || !$media['file_path']) {
+        $media = $this->findByFileId($fileId);
+        if (!$media || empty($media['file_path'])) {
             return null;
         }
-
-        $appUrl = rtrim(env('APP_URL', 'http://localhost'), '/');
+        $appUrl = rtrim((string) env('APP_URL', 'http://localhost'), '/');
         return "{$appUrl}/file/bot{$token}/{$media['file_path']}";
     }
 
     /**
-     * Serve a file from storage
+     * Stream a stored file with safe headers. Never returns.
      */
-    public function serveFile(string $filePath): void
+    public function serveFile(string $filePath): never
     {
-        $absolutePath = $this->uploadDir . '/' . ltrim($filePath, '/');
-
-        if (!file_exists($absolutePath)) {
-            http_response_code(404);
-            echo json_encode(['ok' => false, 'error_code' => 404, 'description' => 'File not found']);
+        $absolutePath = $this->resolveStoredPath($filePath);
+        if ($absolutePath === null || !is_file($absolutePath)) {
+            if (!headers_sent()) {
+                http_response_code(404);
+                header('Content-Type: application/json; charset=utf-8');
+            }
+            echo json_encode(['ok' => false, 'error_code' => 404, 'description' => 'Not Found']);
             exit;
         }
 
-        $mimeType = mime_content_type($absolutePath) ?: 'application/octet-stream';
-        $fileSize = filesize($absolutePath);
+        [$mimeType] = $this->inspectFile($absolutePath);
+        $inline = (str_starts_with($mimeType, 'image/') && $mimeType !== 'image/svg+xml')
+            || str_starts_with($mimeType, 'video/')
+            || str_starts_with($mimeType, 'audio/')
+            || $mimeType === 'application/pdf';
 
-        header('Content-Type: ' . $mimeType);
-        header('Content-Length: ' . $fileSize);
-        header('Cache-Control: public, max-age=31536000, immutable');
-        header('Content-Disposition: inline');
+        if (!headers_sent()) {
+            header('Content-Type: ' . ($inline ? $mimeType : 'application/octet-stream'));
+            header('Content-Length: ' . filesize($absolutePath));
+            header('Cache-Control: private, max-age=3600');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Security-Policy: sandbox; default-src none');
+            header('Content-Disposition: ' . ($inline ? 'inline' : 'attachment') . '; filename="' . basename($absolutePath) . '"');
+        }
 
         readfile($absolutePath);
         exit;
     }
 
-    /**
-     * Validate and save a media file attached to a Bot API request
-     * (InputFile - multipart/form-data upload)
-     */
-    public function processInputFile(string $fieldName, int|string $userId): ?array
+    /** Resolve a stored relative path, rejecting traversal outside the upload directory. */
+    public function resolveStoredPath(string $relativePath): ?string
     {
-        if (!isset($_FILES[$fieldName]) || $_FILES[$fieldName]['error'] === UPLOAD_ERR_NO_FILE) {
+        $relativePath = ltrim($relativePath, '/');
+        if ($relativePath === '' || str_contains($relativePath, '..') || str_contains($relativePath, "\0")) {
             return null;
         }
+        $base = realpath($this->uploadDir);
+        $full = realpath($this->uploadDir . '/' . $relativePath);
+        if ($base === false || $full === false) {
+            return null;
+        }
+        if (!str_starts_with($full, $base . DIRECTORY_SEPARATOR)) {
+            return null;
+        }
+        return $full;
+    }
 
+    /** Validate and save a media file attached to a Bot API request (InputFile multipart). */
+    public function processInputFile(string $fieldName, int|string $userId): ?array
+    {
+        if (!isset($_FILES[$fieldName]) || ($_FILES[$fieldName]['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            return null;
+        }
         return $this->storeUpload($_FILES[$fieldName], $userId);
+    }
+
+    /** Store bytes as a new media file (used by local generators/tests). */
+    public function storeBytes(string $bytes, string $filename, int|string $userId, string $fileIdPrefix = 'file_', ?int $ownerBotId = null): array
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'tgb_');
+        if ($tmp === false) {
+            throw new \RuntimeException('Failed to create temp file');
+        }
+        file_put_contents($tmp, $bytes);
+        try {
+            return $this->storeUpload([
+                'name' => $filename,
+                'type' => '',
+                'tmp_name' => $tmp,
+                'error' => UPLOAD_ERR_OK,
+                'size' => strlen($bytes),
+            ], $userId, $fileIdPrefix, $ownerBotId);
+        } finally {
+            @unlink($tmp);
+        }
+    }
+
+    /** @return array{0: string, 1: ?int, 2: ?int} [mime, width, height] */
+    private function inspectFile(string $path): array
+    {
+        $mimeType = 'application/octet-stream';
+        if (function_exists('finfo_open')) {
+            $finfo = finfo_open(FILEINFO_MIME_TYPE);
+            if ($finfo !== false) {
+                $detected = finfo_file($finfo, $path);
+                finfo_close($finfo);
+                if (is_string($detected) && $detected !== '') {
+                    $mimeType = $detected;
+                }
+            }
+        }
+        $width = null;
+        $height = null;
+        if (str_starts_with($mimeType, 'image/') && $mimeType !== 'image/svg+xml') {
+            $info = @getimagesize($path);
+            if (is_array($info)) {
+                $width = (int) $info[0];
+                $height = (int) $info[1];
+            }
+        }
+        return [$mimeType, $width, $height];
+    }
+
+    private function safeExtension(string $originalName, string $mimeType): string
+    {
+        $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+        if ($ext === '' || in_array($ext, self::BLOCKED_EXTENSIONS, true)) {
+            return '';
+        }
+        if (in_array($ext, self::SAFE_EXTENSIONS, true)) {
+            return $ext;
+        }
+        return '';
+    }
+
+    private function mediaTypeFromMime(string $mimeType): string
+    {
+        return match (true) {
+            str_starts_with($mimeType, 'image/') => 'photo',
+            str_starts_with($mimeType, 'video/') => 'video',
+            str_starts_with($mimeType, 'audio/') => 'audio',
+            default => 'document',
+        };
     }
 
     private function getStoragePath(string $filename): string
     {
-        // Create subdirectories based on hash to avoid flat directory
         $hash = md5($filename);
         return substr($hash, 0, 2) . '/' . substr($hash, 2, 2) . '/' . $filename;
     }
 
-    private function getExtension(string $filename): string
-    {
-        $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-        // Only allow safe extensions
-        $allowed = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'mp4', 'webm', 'ogg', 'mp3', 'wav',
-                     'doc', 'docx', 'pdf', 'zip', 'rar', '7z', 'txt', 'csv', 'xlsx', 'ppt',
-                     'pptx', 'mov', 'avi', 'mkv', 'svg', 'ico', 'tga', 'psd', 'ai', 'eps',
-                     'flac', 'aac', 'm4a', 'opus', 'tgs', 'json', 'html', 'css', 'js'];
-        return in_array($ext, $allowed, true) ? $ext : '';
-    }
-
-    private function ensureDirectories(): void
+    private function ensureUploadDir(): void
     {
         if (!is_dir($this->uploadDir)) {
-            mkdir($this->uploadDir, 0755, true);
-        }
-
-        // Create subdirectory levels 00-ff / 00-ff
-        for ($i = 0; $i < 256; $i++) {
-            $first = str_pad(dechex($i), 2, '0', STR_PAD_LEFT);
-            $subDir = $this->uploadDir . '/' . $first;
-            if (!is_dir($subDir)) {
-                mkdir($subDir, 0755);
-            }
+            @mkdir($this->uploadDir, 0775, true);
         }
     }
 }

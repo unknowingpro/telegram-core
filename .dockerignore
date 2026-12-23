@@ -1,0 +1,11 @@
+.git
+docs
+storage/logs
+storage/cache
+storage/tmp
+storage/data
+storage/sessions
+storage/tg_sessions
+**/._*
+*.log
+*.tmp

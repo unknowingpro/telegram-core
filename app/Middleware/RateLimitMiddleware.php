@@ -3,85 +3,130 @@ declare(strict_types=1);
 
 namespace App\Middleware;
 
+use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 
 /**
- * Rate limit middleware — IP-based request throttling
- * Uses file-backed storage (storage/data/rate_limits.json)
+ * Token-bucket style rate limiter backed by the MySQL rate_limits table.
+ *
+ * Bot routes: per-bot (RATE_LIMIT_BOT_PER_SECOND, default 100/s) and per-chat
+ * (RATE_LIMIT_CHAT_PER_SECOND, default 5/s) limits. Set either env var to 0 to
+ * disable that dimension. Read-only polling methods are never limited.
+ * Client /api routes: per-IP limit (RATE_LIMIT_MAX per RATE_LIMIT_WINDOW seconds).
+ * Exceeding a limit returns Telegram's 429 envelope with parameters.retry_after.
  */
 class RateLimitMiddleware
 {
-    private int $maxRequests;
-    private int $windowSeconds;
-    private string $storagePath;
-
-    public function __construct()
+    public function handle(Request $request): ?Response
     {
-        $this->maxRequests = (int) env('RATE_LIMIT_MAX', 60);
-        $this->windowSeconds = (int) env('RATE_LIMIT_WINDOW', 60);
-        $this->storagePath = BASE_PATH . '/storage/data/rate_limits.json';
+        $uri = $request->uri();
+
+        if (preg_match('#^/bot/?([^/]+)/([^/?]+)#', $uri, $m)) {
+            $method = strtolower($m[2]);
+            if (in_array($method, ['getme', 'getupdates', 'getwebhookinfo'], true)) {
+                return null;
+            }
+            $bot = $request->attribute('bot');
+            if (!is_array($bot)) {
+                return null; // BotAuthMiddleware handles invalid tokens first.
+            }
+
+            $botId = (int) $bot['user_id'];
+
+            $botLimit = (int) env('RATE_LIMIT_BOT_PER_SECOND', 100);
+            if ($botLimit > 0) {
+                $retry = $this->hit("bot:{$botId}", $botLimit, 1);
+                if ($retry !== null) {
+                    return Response::error(
+                        'Too Many Requests: retry after ' . $retry,
+                        429,
+                        ['retry_after' => $retry]
+                    );
+                }
+            }
+
+            $chat = $request->has('chat_id') ? $request->input('chat_id') : null;
+            $key = $this->chatBucketKey($chat);
+            if ($key !== null) {
+                $chatLimit = (int) env('RATE_LIMIT_CHAT_PER_SECOND', 5);
+                if ($chatLimit > 0) {
+                    $retry = $this->hit("chat:{$botId}:{$key}", $chatLimit, 1);
+                    if ($retry !== null) {
+                        return Response::error(
+                            'Too Many Requests: retry after ' . $retry,
+                            429,
+                            ['retry_after' => $retry]
+                        );
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        if (str_starts_with($uri, '/api')) {
+            $limit = (int) env('RATE_LIMIT_MAX', 600);
+            $window = max(1, (int) env('RATE_LIMIT_WINDOW', 60));
+            if ($limit > 0) {
+                $retry = $this->hit('ip:' . $request->ip(), $limit, $window);
+                if ($retry !== null) {
+                    return Response::error(
+                        'Too Many Requests: retry after ' . $retry,
+                        429,
+                        ['retry_after' => $retry]
+                    );
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
-     * Handle the request
+     * Normalize chat_id spellings (" 100002", "0100002", "100002.0", -100…) to one bucket key
+     * so that numeric variants of the same chat share the same per-chat limit.
      */
-    public function handle(Request $request): ?Response
+    private function chatBucketKey(mixed $chat): ?string
     {
-        $ip = $request->ip();
-        $key = $this->getKey($ip);
+        if (!is_scalar($chat) || is_bool($chat)) {
+            return null;
+        }
+        $raw = trim((string) $chat);
+        if ($raw === '') {
+            return null;
+        }
+        if (is_numeric($raw)) {
+            return substr((string) (int) (float) $raw, 0, 64);
+        }
+        return substr('@' . strtolower(ltrim($raw, '@')), 0, 64);
+    }
+
+    /**
+     * Record a hit and return retry_after seconds when the bucket is over limit.
+     */
+    private function hit(string $bucket, int $limit, int $window): ?int
+    {
         $now = time();
-
-        // Load rate limit data
-        $data = $this->loadData();
-
-        // Clean expired entries
-        if (isset($data[$key])) {
-            $data[$key] = array_filter($data[$key], function ($timestamp) use ($now) {
-                return ($now - $timestamp) < $this->windowSeconds;
-            });
-        }
-
-        $currentCount = count($data[$key] ?? []);
-
-        if ($currentCount >= $this->maxRequests) {
-            $retryAfter = $this->windowSeconds - ($now - min($data[$key]));
-            return Response::error(
-                'Rate limit exceeded',
-                429,
-                ['retry_after' => max(1, $retryAfter)]
+        try {
+            $db = Database::getInstance();
+            // Fixed window: reset only after $window seconds, otherwise increment within the window.
+            $db->raw(
+                'INSERT INTO rate_limits (bucket, hits, window_start) VALUES (?, 1, ?)
+                 ON DUPLICATE KEY UPDATE
+                    hits = IF(window_start <= ? - ?, 1, hits + 1),
+                    window_start = IF(window_start <= ? - ?, ?, window_start)',
+                [$bucket, $now, $now, $window, $now, $window, $now]
             );
+            $row = $db->rawFetch('SELECT hits, window_start FROM rate_limits WHERE bucket = ?', [$bucket]);
+        } catch (\Throwable) {
+            return null; // Never take the API down because the limiter storage failed.
         }
 
-        // Record this request
-        $data[$key][] = $now;
-        $this->saveData($data);
-
-        return null; // Continue to controller
-    }
-
-    private function getKey(string $ip): string
-    {
-        return "rate_limit:{$ip}";
-    }
-
-    private function loadData(): array
-    {
-        if (!file_exists($this->storagePath)) {
-            return [];
+        if ($row && (int) $row['hits'] > $limit) {
+            $elapsed = $now - (int) $row['window_start'];
+            return max(1, $window - $elapsed);
         }
-
-        $content = file_get_contents($this->storagePath);
-        return json_decode($content, true) ?? [];
-    }
-
-    private function saveData(array $data): void
-    {
-        $dir = dirname($this->storagePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
-
-        file_put_contents($this->storagePath, json_encode($data), LOCK_EX);
+        return null;
     }
 }

@@ -1,10 +1,10 @@
 # Environment
 .env
 .env.*
+!.env.example
 
 # Dependencies
 /vendor/
-composer.lock
 
 # Storage (writable at runtime)
 /storage/cache/
@@ -24,7 +24,12 @@ composer.lock
 
 # OS
 .DS_Store
+._*
 Thumbs.db
+
+# Tooling
+/.freebuff/
+/.claude/
 
 # Backup / Old versions - never commit
 /backup/
@@ -33,13 +38,12 @@ Thumbs.db
 # Documentation - not for repo
 /docs/
 
-# Claude / AI tools
-/.claude/
-
 # Test & temp files
 *.tmp
 *.bak
 *.log
+/tests/
+/bin/conformance.php
 .phpunit.result.cache
 phpunit.xml
 .php-cs-fixer.cache

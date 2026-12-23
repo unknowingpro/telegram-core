@@ -4,34 +4,27 @@ declare(strict_types=1);
 namespace App\Core;
 
 /**
- * HTTP router — dispatches GET/POST to controller actions
- * Supports parameterized routes and middleware groups
+ * HTTP router — dispatches GET/POST to controller actions.
+ * Supports parameterized routes and middleware groups.
+ * Bot API method names are matched case-insensitively (Telegram allows any case).
  */
 class Router
 {
     private array $routes = [];
     private array $groups = [];
+    /** @var array<int, array<int, string>> */
     private array $middleware = [];
 
-    /**
-     * Register a GET route
-     */
     public function get(string $path, string $handler): self
     {
         return $this->addRoute('GET', $path, $handler);
     }
 
-    /**
-     * Register a POST route
-     */
     public function post(string $path, string $handler): self
     {
         return $this->addRoute('POST', $path, $handler);
     }
 
-    /**
-     * Register routes for both GET and POST
-     */
     public function match(array $methods, string $path, string $handler): self
     {
         foreach ($methods as $method) {
@@ -40,12 +33,8 @@ class Router
         return $this;
     }
 
-    /**
-     * Start a route group with prefix and/or middleware
-     */
     public function group(string $prefix, callable $callback, array $middleware = []): void
     {
-        $previousPrefix = $this->groups;
         $this->groups[] = $prefix;
         $this->middleware[] = $middleware;
 
@@ -60,38 +49,38 @@ class Router
         $prefix = implode('', $this->groups);
         $fullPath = $prefix . $path;
 
+        $mw = [];
+        foreach ($this->middleware as $groupMiddleware) {
+            if (is_array($groupMiddleware)) {
+                $mw = array_merge($mw, $groupMiddleware);
+            }
+        }
+
         $this->routes[] = [
             'method' => $method,
             'path' => $fullPath,
             'handler' => $handler,
-            'middleware' => end($this->middleware) ?? [],
+            'middleware' => array_values($mw),
         ];
 
-        // Auto-register /bot{token}/method alt for /bot/{token}/method (Telegram format)
-        if (preg_match('#^/(bot)/\{(\w+)\}/#', $fullPath, $m)) {
-            $altPath = '/' . $m[1] . '{' . $m[2] . '}/' . substr($fullPath, strlen($m[0]));
+        // Auto-register /bot{token}/method alongside /bot/{token}/method (Telegram canonical form)
+        if (preg_match('#^/bot/\{(\w+)\}/(.+)$#', $fullPath, $m)) {
             $this->routes[] = [
                 'method' => $method,
-                'path' => $altPath,
+                'path' => '/bot{' . $m[1] . '}/' . $m[2],
                 'handler' => $handler,
-                'middleware' => end($this->middleware) ?? [],
+                'middleware' => array_values($mw),
             ];
         }
 
         return $this;
     }
 
-    /**
-     * Register routes for all methods
-     */
     public function any(string $path, string $handler): self
     {
         return $this->match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], $path, $handler);
     }
 
-    /**
-     * Dispatch a request to the matching route
-     */
     public function dispatch(Request $request): Response
     {
         $method = $request->method();
@@ -103,57 +92,60 @@ class Router
             }
 
             $params = $this->matchRoute($route['path'], $uri);
-            if ($params !== false) {
-                // Run middleware
-                foreach ($route['middleware'] as $mw) {
-                    $result = $this->runMiddleware($mw, $request);
-                    if ($result instanceof Response) {
-                        return $result;
-                    }
-                }
-
-                // Execute handler: "Controller@method"
-                return $this->callHandler($route['handler'], $params, $request);
+            if ($params === false) {
+                continue;
             }
+
+            $request->setRouteParams($params);
+
+            foreach ($route['middleware'] as $mw) {
+                $result = $this->runMiddleware($mw, $request);
+                if ($result instanceof Response) {
+                    return $result;
+                }
+            }
+
+            return $this->callHandler($route['handler'], $params, $request);
         }
 
         return Response::error('Not Found', 404);
     }
 
-    /**
-     * Match a route pattern against a URI
-     * Supports {param} and {param:regex} placeholders
-     */
     private function matchRoute(string $pattern, string $uri): array|false
     {
-        // Handle {param:regex} — custom regex patterns first
-        $regex = preg_replace('#\{(\w+):([^}]+)\}#', '(?P<$1>$2)', $pattern);
-        // Handle {param} — default to [^/]+
+        $regex = preg_replace_callback('#\{(\w+):([^}]+)\}#', static function (array $m): string {
+            $name = $m[1];
+            $inner = str_replace('#', '\#', $m[2]);
+            return '(?P<' . $name . '>' . $inner . ')';
+        }, $pattern);
         $regex = preg_replace('#\{(\w+)\}#', '(?P<$1>[^/]+)', $regex);
-        $regex = '#^' . $regex . '$#';
+        $flags = str_starts_with($pattern, '/bot') ? 'i' : '';
+        $regex = '#^' . $regex . '$#' . $flags;
 
         if (preg_match($regex, $uri, $matches)) {
-            // Filter out numeric keys
             return array_filter($matches, 'is_string', ARRAY_FILTER_USE_KEY);
         }
 
         return false;
     }
 
-    /**
-     * Execute a controller@action handler
-     */
     private function callHandler(string $handler, array $params, Request $request): Response
     {
-        [$controllerClass, $action] = explode('@', $handler);
+        if (!str_contains($handler, '@')) {
+            throw new \RuntimeException("Invalid route handler: {$handler}");
+        }
+        [$controllerClass, $action] = explode('@', $handler, 2);
 
-        // Resolve from container or instantiate
         $container = App::getInstance()->getContainer();
         $controller = $container->has($controllerClass)
             ? $container->make($controllerClass)
             : new $controllerClass();
 
-        // Merge route params into request body for easy access
+        if (!method_exists($controller, $action)) {
+            return Response::error('Not Found', 404);
+        }
+
+        // Legacy controllers read some params from $_REQUEST.
         foreach ($params as $key => $value) {
             $_REQUEST[$key] = $value;
         }
@@ -161,22 +153,15 @@ class Router
         return $controller->$action($request, ...array_values($params));
     }
 
-    /**
-     * Run a middleware class
-     */
     private function runMiddleware(string $middlewareClass, Request $request): mixed
     {
         if (!class_exists($middlewareClass)) {
             return null;
         }
-
         $middleware = new $middlewareClass();
         return $middleware->handle($request);
     }
 
-    /**
-     * Get all registered routes (for debugging)
-     */
     public function getRoutes(): array
     {
         return $this->routes;
