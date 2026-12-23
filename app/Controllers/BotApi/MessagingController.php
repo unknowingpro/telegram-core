@@ -6,7 +6,7 @@ namespace App\Controllers\BotApi;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
-use App\Services\BotApi\UpdateQueue;
+use App\Services\MessageMutationService;
 use App\Services\MessagingService;
 
 /**
@@ -16,15 +16,14 @@ use App\Services\MessagingService;
  */
 class MessagingController extends BotApiController
 {
-    /** Message content types that can carry a caption (editMessageCaption). */
-    private const CAPTION_CONTENT_TYPES = ['animation', 'audio', 'document', 'live_photo', 'paid_media', 'photo', 'video', 'voice'];
-
     private MessagingService $msg;
+    private MessageMutationService $mutations;
 
     public function __construct()
     {
         parent::__construct();
         $this->msg = new MessagingService($this->db);
+        $this->mutations = new MessageMutationService($this->db, $this->ser);
     }
 
     // ==================================================================
@@ -640,9 +639,7 @@ class MessagingController extends BotApiController
         if ($target['inline']) {
             return $this->ok(true);
         }
-        if (!in_array((string) ($target['message']['content_type'] ?? 'text'), ['text', 'rich_message'], true)) {
-            throw TelegramApiException::badRequest('there is no text in the message to edit');
-        }
+        $this->mutations->assertTextEditable($target['message']);
 
         $changes = [];
         $rich = $request->input('rich_message');
@@ -696,9 +693,7 @@ class MessagingController extends BotApiController
         if ($target['inline']) {
             return $this->ok(true);
         }
-        if (!in_array((string) ($target['message']['content_type'] ?? 'text'), self::CAPTION_CONTENT_TYPES, true)) {
-            throw TelegramApiException::badRequest('there is no caption in the message to edit');
-        }
+        $this->mutations->assertCaptionEditable($target['message']);
 
         $changes = [];
         $captionIn = $request->input('caption');
@@ -923,7 +918,7 @@ class MessagingController extends BotApiController
             throw TelegramApiException::badRequest("message can't be deleted");
         }
 
-        $this->db->table('messages')->where('id', $message['id'])->update(['deleted_at' => now()]);
+        $this->mutations->softDelete((int) $message['id']);
         return $this->ok(true);
     }
 
@@ -951,9 +946,7 @@ class MessagingController extends BotApiController
             $toDelete[] = $message['id'];
         }
 
-        if ($toDelete !== []) {
-            $this->db->table('messages')->whereIn('id', $toDelete)->update(['deleted_at' => now()]);
-        }
+        $this->mutations->softDeleteMany($toDelete);
         return $this->ok(true);
     }
 
@@ -969,77 +962,10 @@ class MessagingController extends BotApiController
         $message = $this->requireMessage($chatId, $this->intParam($request, 'message_id') ?? 0, 'message not found');
 
         $reactionIn = $request->input('reaction');
-        $reactions = [];
-        if (is_array($reactionIn)) {
-            foreach ($reactionIn as $rx) {
-                if (!is_array($rx) || empty($rx['type']) || !is_string($rx['type'])) {
-                    throw TelegramApiException::badRequest('invalid reaction');
-                }
-                switch ($rx['type']) {
-                    case 'emoji':
-                        if (empty($rx['emoji']) || !is_string($rx['emoji'])) {
-                            throw TelegramApiException::badRequest('invalid reaction emoji');
-                        }
-                        $reactions[] = ['type' => 'emoji', 'emoji' => $rx['emoji']];
-                        break;
-                    case 'custom_emoji':
-                        if (empty($rx['custom_emoji_id'])) {
-                            throw TelegramApiException::badRequest('invalid custom emoji reaction');
-                        }
-                        $reactions[] = ['type' => 'custom_emoji', 'custom_emoji_id' => (string) $rx['custom_emoji_id']];
-                        break;
-                    case 'paid':
-                        $reactions[] = ['type' => 'paid'];
-                        break;
-                    default:
-                        throw TelegramApiException::badRequest('invalid reaction type');
-                }
-            }
-        }
-        if (count($reactions) > 100) {
-            throw TelegramApiException::badRequest('too many reactions');
-        }
-
+        // A missing or non-array value removes the bot's reactions (Bot API behavior).
+        $reactions = is_array($reactionIn) ? $this->mutations->normalizeReactions($reactionIn, 100) : [];
         $isBig = $this->msg->boolVal($request, 'is_big');
-        $existing = $this->db->table('message_reactions')
-            ->where('message_id', $message['id'])
-            ->where('user_id', $botId)
-            ->whereNull('actor_chat_id')
-            ->first();
-        $old = $existing ? json_decode_array($existing['reactions'] ?? null, []) : [];
-
-        if ($reactions === []) {
-            if ($existing) {
-                $this->db->table('message_reactions')->where('id', $existing['id'])->delete();
-            }
-        } elseif ($existing) {
-            $this->db->table('message_reactions')->where('id', $existing['id'])->update([
-                'reactions' => $this->msg->json($reactions),
-                'is_big' => $isBig ? 1 : 0,
-                'date' => time(),
-            ]);
-        } else {
-            $this->db->table('message_reactions')->insert([
-                'message_id' => $message['id'],
-                'chat_id' => $chatId,
-                'user_id' => $botId,
-                'actor_chat_id' => null,
-                'reactions' => $this->msg->json($reactions),
-                'is_big' => $isBig ? 1 : 0,
-                'date' => time(),
-            ]);
-        }
-
-        if ($old != $reactions) {
-            (new UpdateQueue($this->db, $this->ser))->pushToChatAdmins($chatId, 'message_reaction', [
-                'chat' => $this->ser->chat($chat),
-                'message_id' => (int) $message['message_id'],
-                'user' => $this->ser->user($botId),
-                'date' => time(),
-                'old_reaction' => $old,
-                'new_reaction' => $reactions,
-            ], $botId);
-        }
+        $this->mutations->setReactions($message, $chatId, $botId, $reactions, $isBig, true);
 
         return $this->ok(true);
     }

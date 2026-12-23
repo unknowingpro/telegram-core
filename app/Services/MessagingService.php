@@ -25,6 +25,7 @@ class MessagingService
     private MessageStore $store;
     private UpdateQueue $queue;
     private FileService $files;
+    private MessageMutationService $mutations;
 
     public function __construct(?Database $db = null)
     {
@@ -34,11 +35,17 @@ class MessagingService
         $this->queue = new UpdateQueue($this->db, $this->ser);
         $this->store = new MessageStore($this->db, $this->queue);
         $this->files = new FileService();
+        $this->mutations = new MessageMutationService($this->db, $this->ser, $this->queue);
     }
 
     public function db(): Database
     {
         return $this->db;
+    }
+
+    public function mutations(): MessageMutationService
+    {
+        return $this->mutations;
     }
 
     // ------------------------------------------------------------------
@@ -1785,37 +1792,7 @@ class MessagingService
      */
     public function isUnchanged(array $message, array $changes): bool
     {
-        $jsonCols = ['entities', 'caption_entities', 'reply_markup', 'link_preview_options', 'content_data'];
-        foreach ($changes as $col => $value) {
-            $current = $message[$col] ?? null;
-            if (in_array($col, $jsonCols, true)) {
-                $curArr = $this->decodeNullableJson($current);
-                $newArr = is_array($value) ? $value : $this->decodeNullableJson($value);
-                if ($curArr != $newArr) {
-                    return false;
-                }
-                continue;
-            }
-            if ($current === null && $value === null) {
-                continue;
-            }
-            if ((string) $current !== (string) $value) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private function decodeNullableJson(mixed $value): mixed
-    {
-        if ($value === null || $value === '') {
-            return null;
-        }
-        if (is_array($value)) {
-            return $value;
-        }
-        $decoded = json_decode((string) $value, true);
-        return json_last_error() === JSON_ERROR_NONE ? $decoded : null;
+        return $this->mutations->isUnchanged($message, $changes);
     }
 
     /**
@@ -1823,18 +1800,7 @@ class MessagingService
      */
     public function applyEdit(array $messageRow, array $changes): array
     {
-        $jsonCols = ['entities', 'caption_entities', 'reply_markup', 'link_preview_options', 'content_data', 'forward_origin', 'quote', 'external_reply', 'reply_to_story', 'extra'];
-        foreach ($jsonCols as $col) {
-            if (array_key_exists($col, $changes) && is_array($changes[$col])) {
-                $changes[$col] = $this->json($changes[$col]);
-            }
-        }
-        $changes['edit_date'] = time();
-
-        $this->db->table('messages')->where('id', $messageRow['id'])->update($changes);
-        $fresh = $this->db->table('messages')->where('id', $messageRow['id'])->first() ?? $messageRow;
-        $this->queue->queueMessage($fresh, true);
-        return $fresh;
+        return $this->mutations->applyEdit($messageRow, $changes);
     }
 
     /**
