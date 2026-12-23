@@ -22,6 +22,10 @@ $router->group('/api', function (Router $router) {
     $router->get('/users', 'App\Controllers\ClientApi\UserController@search');
     $router->get('/users/{id}', 'App\Controllers\ClientApi\UserController@show');
 
+    // Media upload and access-controlled download
+    $router->post('/media', 'App\Controllers\ClientApi\MediaController@upload');
+    $router->get('/files/{fileId}', 'App\Controllers\ClientApi\MediaController@download');
+
     // Chats
     $router->get('/chats', 'App\Controllers\ClientApi\ChatController@index');
     $router->post('/chats', 'App\Controllers\ClientApi\ChatController@store');

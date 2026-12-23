@@ -206,7 +206,7 @@ class ChatController extends ClientApiController
         return $this->ok($out);
     }
 
-    /** POST /api/chats/{id}/members {user_id} */
+    /** POST /api/chats/{id}/members {user_id} or {username} */
     public function addMember(Request $request, string $id): Response
     {
         $request->all(); // surface malformed JSON body as 400
@@ -216,18 +216,31 @@ class ChatController extends ClientApiController
             throw TelegramApiException::badRequest("members can't be added to a private chat");
         }
 
-        $targetRaw = $request->input('user_id');
-        if (!is_numeric($targetRaw)) {
-            throw TelegramApiException::badRequest('user_id is required');
-        }
-        $targetId = (int) $targetRaw;
-        if (!$this->db->table('users')->where('id', $targetId)->exists()) {
-            throw TelegramApiException::badRequest('user not found');
+        $userIdRaw = $request->input('user_id');
+        $usernameRaw = $request->input('username');
+        $hasUserId = $userIdRaw !== null && $userIdRaw !== '';
+        $hasUsername = is_string($usernameRaw) && trim($usernameRaw) !== '';
+        if (!$hasUserId && !$hasUsername) {
+            throw TelegramApiException::badRequest('user_id or username is required');
         }
 
+        // Check the invite right before resolving the target user (no username oracle).
         if (!$this->canInvite($chat, $member)) {
             throw TelegramApiException::forbidden('not enough rights to invite users');
         }
+
+        if ($hasUserId) {
+            if (!is_numeric($userIdRaw)) {
+                throw TelegramApiException::badRequest('invalid user_id');
+            }
+            $targetUser = $this->db->table('users')->where('id', (int) $userIdRaw)->first();
+        } else {
+            $targetUser = is_string($usernameRaw) ? $this->chats->findUserByUsername($usernameRaw) : null;
+        }
+        if (!$targetUser) {
+            throw TelegramApiException::badRequest('user not found');
+        }
+        $targetId = (int) $targetUser['id'];
 
         $existing = $this->access->getMember($chatId, $targetId);
         if ($existing && $this->access->isActiveMember($existing)) {

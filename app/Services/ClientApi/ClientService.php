@@ -22,6 +22,19 @@ class ClientService
         $this->access = new ChatAccessService($this->db);
     }
 
+    /** Find a user by username (with or without a leading @), case-insensitively. */
+    public function findUserByUsername(string $username): ?array
+    {
+        $username = ltrim(trim($username), '@');
+        if ($username === '') {
+            return null;
+        }
+        return $this->db->rawFetch(
+            'SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1',
+            [$username]
+        );
+    }
+
     /** Find an existing private chat that contains both users as active members. */
     public function findPrivateChatBetween(int $userA, int $userB): ?array
     {
