@@ -3,188 +3,259 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\TelegramApiException;
 use App\Models\UpdateModel;
+use App\Services\BotApi\UpdateQueue;
+use App\Services\WebhookUrlPolicy;
 
 /**
- * Update controller — handles getUpdates, setWebhook, deleteWebhook, getWebhookInfo
- * Mirrors Telegram Bot API update methods exactly
+ * Bot API update methods: getUpdates, setWebhook, deleteWebhook, getWebhookInfo.
  */
-class UpdateController extends BaseController
+class UpdateController extends BotApiController
 {
-    private UpdateModel $updateModel;
+    private UpdateModel $updates;
 
     public function __construct()
     {
         parent::__construct();
-        $this->updateModel = new UpdateModel();
+        $this->updates = new UpdateModel();
     }
 
     /**
-     * getUpdates — Long polling to receive updates
-     *
-     * When timeout > 0, blocks for up to that many seconds waiting for new updates.
-     * Uses short sleep-poll cycles to avoid blocking DB connections.
+     * getUpdates — long polling with Telegram offset/confirmation semantics.
      */
-    public function getUpdates(Request $request, string $token): Response
+    public function getUpdates(Request $request, string $token = ''): Response
     {
-        $userId = $this->getBotId($token);
-        $offset = $this->intInput($request, 'offset', 0);
-        $limit = min($this->intInput($request, 'limit', 100), 100);
-        $timeout = $this->intInput($request, 'timeout', 0);
-        $allowedUpdates = $this->input($request, 'allowed_updates');
+        $botUserId = $this->botUserId($request);
 
-        // Parse allowed_updates JSON
-        if (is_string($allowedUpdates)) {
-            $allowedUpdates = json_decode($allowedUpdates, true);
+        if ($this->updates->hasActiveWebhook($botUserId)) {
+            throw TelegramApiException::conflict(
+                "can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first"
+            );
         }
 
-        // Clamp timeout to prevent excessive blocking (0-60 seconds)
-        $timeout = max(0, min($timeout, 60));
+        $offset = $this->intParam($request, 'offset', 0) ?? 0;
+        $limit = $this->intParam($request, 'limit', 100) ?? 100;
+        if ($limit < 1 || $limit > 100) {
+            throw TelegramApiException::badRequest('limit must be between 1 and 100');
+        }
+        $timeout = $this->intParam($request, 'timeout', 0) ?? 0;
+        $timeout = max(0, min(60, $timeout));
 
-        // Long-poll: if timeout > 0 and no updates yet, sleep-poll until
-        // we have data or the timeout expires
-        $maxWait = time() + $timeout;
-        $polled = false;
+        $allowedTypes = null;
+        if ($request->has('allowed_updates')) {
+            $rawAllowed = $this->arrayParam($request, 'allowed_updates');
+            $allowedTypes = array_values(array_filter($rawAllowed, 'is_string'));
+            if ($allowedTypes === []) {
+                $allowedTypes = null; // empty list = all update types
+            } else {
+                $invalid = array_diff($allowedTypes, UpdateQueue::TYPES);
+                if ($invalid !== []) {
+                    throw TelegramApiException::badRequest(
+                        'allowed_updates must be an array of valid update types'
+                    );
+                }
+            }
+        }
 
-        do {
-            // Get updates from queue
-            $updates = $this->updateModel->getUpdates($userId, $offset, $limit, $allowedUpdates);
+        // Offset handling: confirm everything before the first requested update.
+        $fromId = 1;
+        if ($offset > 0) {
+            $this->updates->confirmBefore($botUserId, $offset);
+            $fromId = $offset;
+        } elseif ($offset < 0) {
+            $latest = $this->updates->getLatestUpdateId($botUserId);
+            $fromId = max(1, $latest + $offset + 1);
+            $this->updates->confirmBefore($botUserId, $fromId);
+        }
 
-            if (!empty($updates)) {
-                // Found updates — return immediately
-                $result = array_map([$this->updateModel, 'toTelegram'], $updates);
+        $deadline = microtime(true) + $timeout;
+        $pollIntervalUs = $timeout > 0 ? 200_000 : 0;
 
-                // Mark as read up to the highest update ID returned
-                $lastId = max(array_column($updates, 'id'));
-                $this->updateModel->markAsRead($userId, (int) $lastId);
-
+        while (true) {
+            $rows = $this->updates->getPending($botUserId, $fromId, $limit, $allowedTypes);
+            if ($rows !== []) {
+                $this->updates->markDelivered(array_column($rows, 'id'));
+                $result = array_map([$this->ser, 'update'], $rows);
                 return $this->ok($result);
             }
 
-            if ($timeout > 0 && time() < $maxWait) {
-                // No updates yet and we have time — sleep briefly then poll again
-                $polled = true;
-                usleep(250_000); // 250ms between polls
-            } else {
+            if ($timeout <= 0 || microtime(true) >= $deadline) {
                 break;
             }
-        } while (true);
+            usleep($pollIntervalUs);
+        }
 
-        // No updates available (or timeout expired) — return empty array
         return $this->ok([]);
     }
 
     /**
-     * setWebhook — Set webhook URL
+     * setWebhook — registers a webhook URL with validation.
      */
-    public function setWebhook(Request $request, string $token): Response
+    public function setWebhook(Request $request, string $token = ''): Response
     {
-        try {
-            $url = $this->required($request, 'url');
-            $secretToken = $this->input($request, 'secret_token');
-            $allowedUpdates = $this->input($request, 'allowed_updates');
-            $maxConnections = $this->intInput($request, 'max_connections', 40);
-            $ipAddress = $this->input($request, 'ip_address');
-            $dropPendingUpdates = $this->boolInput($request, 'drop_pending_updates');
-            $hasCustomCertificate = $this->boolInput($request, 'certificate') || $this->input($request, 'certificate') !== null;
+        $botUserId = $this->botUserId($request);
+        $url = trim((string) $this->strParam($request, 'url', ''));
 
-            $botId = $this->getBotId($token);
-
-            // Delete existing webhook if drop_pending_updates
-            if ($dropPendingUpdates) {
-                $this->db->table('webhooks')
-                    ->where('user_id', $botId)
-                    ->delete();
+        // Empty URL removes the webhook integration (Telegram semantics).
+        if ($url === '') {
+            $this->db->table('webhooks')->where('user_id', $botUserId)->delete();
+            if ($this->boolParam($request, 'drop_pending_updates', false)) {
+                $this->updates->dropPending($botUserId);
             }
-
-            // Upsert webhook
-            $existing = $this->db->table('webhooks')
-                ->where('user_id', $botId)
-                ->first();
-
-            $webhookData = [
-                'url' => $url,
-                'secret_token' => $secretToken,
-                'allowed_updates' => is_string($allowedUpdates) ? $allowedUpdates : json_encode($allowedUpdates),
-                'has_custom_certificate' => $hasCustomCertificate,
-                'max_connections' => $maxConnections,
-                'ip_address' => $ipAddress,
-            ];
-
-            if ($existing) {
-                $this->db->table('webhooks')
-                    ->where('user_id', $botId)
-                    ->update($webhookData);
-            } else {
-                $webhookData['user_id'] = $botId;
-                $webhookData['pending_update_count'] = 0;
-                $this->db->table('webhooks')->insert($webhookData);
-            }
-
             return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
         }
-    }
 
-    /**
-     * deleteWebhook — Remove webhook
-     */
-    public function deleteWebhook(Request $request, string $token): Response
-    {
-        $botId = $this->getBotId($token);
-        $dropPending = $this->boolInput($request, 'drop_pending_updates');
+        WebhookUrlPolicy::validateUrl($url);
 
-        $this->db->table('webhooks')
-            ->where('user_id', $botId)
-            ->delete();
+        $ipAddress = $this->strParam($request, 'ip_address');
+        if ($ipAddress !== null && $ipAddress !== '') {
+            $ipAddress = trim($ipAddress);
+            WebhookUrlPolicy::validateIpAddress($ipAddress);
+        }
 
-        if ($dropPending) {
-            $this->db->table('updates')
-                ->where('user_id', $botId)
-                ->delete();
+        $maxConnections = $this->intParam($request, 'max_connections', 40) ?? 40;
+        if ($maxConnections < 1 || $maxConnections > 100) {
+            throw TelegramApiException::badRequest('max_connections must be between 1 and 100');
+        }
+
+        $allowedUpdates = null;
+        if ($request->has('allowed_updates')) {
+            $allowedUpdates = array_values(array_filter($this->arrayParam($request, 'allowed_updates'), 'is_string'));
+            $invalid = array_diff($allowedUpdates, UpdateQueue::TYPES);
+            if ($invalid !== []) {
+                throw TelegramApiException::badRequest('allowed_updates must be an array of valid update types');
+            }
+        }
+
+        $secretToken = $this->strParam($request, 'secret_token');
+        if ($secretToken !== null && $secretToken !== '') {
+            if (strlen($secretToken) > 256 || preg_match('/^[A-Za-z0-9_-]+$/', $secretToken) !== 1) {
+                throw TelegramApiException::badRequest(
+                    'secret_token must contain 1-256 characters A-Z, a-z, 0-9, _ and -'
+                );
+            }
+        } else {
+            $secretToken = null;
+        }
+
+        $hasCertificate = false;
+        $certificate = null;
+        $certInput = $request->input('certificate');
+        if ($certInput !== null && $certInput !== '') {
+            if (is_array($certInput) && !empty($certInput['tmp_name']) && is_file((string) $certInput['tmp_name'])) {
+                $contents = file_get_contents((string) $certInput['tmp_name']);
+                if ($contents === false) {
+                    throw TelegramApiException::badRequest('bad webhook: failed to read certificate');
+                }
+                $certificate = $contents;
+                $hasCertificate = true;
+            } elseif (is_string($certInput)) {
+                $certificate = $certInput;
+                $hasCertificate = true;
+            }
+        }
+
+        if ($this->boolParam($request, 'drop_pending_updates', false)) {
+            $this->updates->dropPending($botUserId);
+        }
+
+        $pendingCount = $this->updates->countUndelivered($botUserId);
+        $now = now();
+        $data = [
+            'url' => $url,
+            'secret_token' => $secretToken,
+            'allowed_updates' => $allowedUpdates !== null
+                ? json_encode($allowedUpdates, JSON_UNESCAPED_UNICODE)
+                : null,
+            'ip_address' => ($ipAddress !== null && $ipAddress !== '') ? $ipAddress : null,
+            'max_connections' => $maxConnections,
+            'has_custom_certificate' => $hasCertificate ? 1 : 0,
+            'certificate' => $certificate,
+            'pending_update_count' => $pendingCount,
+            'is_active' => 1,
+            'last_error' => null,
+            'last_error_date' => null,
+            'last_synchronization_error_date' => null,
+            'updated_at' => $now,
+        ];
+
+        $existing = $this->db->table('webhooks')->where('user_id', $botUserId)->first();
+        if ($existing) {
+            $this->db->table('webhooks')->where('id', $existing['id'])->update($data);
+        } else {
+            $data['user_id'] = $botUserId;
+            $data['created_at'] = $now;
+            $this->db->table('webhooks')->insert($data);
         }
 
         return $this->ok(true);
     }
 
     /**
-     * getWebhookInfo — Get current webhook config
+     * deleteWebhook — remove webhook integration, optionally dropping pending updates.
      */
-    public function getWebhookInfo(Request $request, string $token): Response
+    public function deleteWebhook(Request $request, string $token = ''): Response
     {
-        $botId = $this->getBotId($token);
+        $botUserId = $this->botUserId($request);
 
-        $webhook = $this->db->table('webhooks')
-            ->where('user_id', $botId)
-            ->first();
+        $this->db->table('webhooks')->where('user_id', $botUserId)->delete();
 
-        if (!$webhook) {
+        if ($this->boolParam($request, 'drop_pending_updates', false)) {
+            $this->updates->dropPending($botUserId);
+        }
+
+        return $this->ok(true);
+    }
+
+    /**
+     * getWebhookInfo — current webhook status (WebhookInfo object).
+     */
+    public function getWebhookInfo(Request $request, string $token = ''): Response
+    {
+        $botUserId = $this->botUserId($request);
+        $webhook = $this->db->table('webhooks')->where('user_id', $botUserId)->where('is_active', 1)->first();
+
+        if (!$webhook || trim((string) $webhook['url']) === '') {
             return $this->ok([
                 'url' => '',
                 'has_custom_certificate' => false,
                 'pending_update_count' => 0,
-                'last_error_date' => null,
-                'last_error_message' => null,
-                'last_synchronization_error_date' => null,
-                'max_connections' => 40,
-                'ip_address' => null,
             ]);
         }
 
-        return $this->ok([
-            'url' => $webhook['url'],
-            'has_custom_certificate' => (bool) $webhook['has_custom_certificate'],
-            'pending_update_count' => (int) ($webhook['pending_update_count'] ?? 0),
-            'last_error_date' => $webhook['last_error_date'] ?? null,
-            'last_error_message' => $webhook['last_error'] ?? null,
-            'last_synchronization_error_date' => null,
-            'max_connections' => (int) ($webhook['max_connections'] ?? 40),
-            'ip_address' => $webhook['ip_address'] ?? null,
-        ]);
-    }
+        $pendingCount = $this->updates->countUndelivered($botUserId);
+        if ((int) ($webhook['pending_update_count'] ?? -1) !== $pendingCount) {
+            $this->db->table('webhooks')->where('id', $webhook['id'])->update(['pending_update_count' => $pendingCount]);
+        }
 
+        $info = [
+            'url' => (string) $webhook['url'],
+            'has_custom_certificate' => (bool) $webhook['has_custom_certificate'],
+            'pending_update_count' => $pendingCount,
+        ];
+        if (!empty($webhook['ip_address'])) {
+            $info['ip_address'] = (string) $webhook['ip_address'];
+        }
+        if (!empty($webhook['last_error_date'])) {
+            $info['last_error_date'] = (int) $webhook['last_error_date'];
+        }
+        if (!empty($webhook['last_error'])) {
+            $info['last_error_message'] = (string) $webhook['last_error'];
+        }
+        if (!empty($webhook['last_synchronization_error_date'])) {
+            $info['last_synchronization_error_date'] = (int) $webhook['last_synchronization_error_date'];
+        }
+        $info['max_connections'] = (int) ($webhook['max_connections'] ?? 40);
+        if ($webhook['allowed_updates'] !== null) {
+            $decoded = json_decode((string) $webhook['allowed_updates'], true);
+            if (is_array($decoded)) {
+                $info['allowed_updates'] = $decoded;
+            }
+        }
+
+        return $this->ok($info);
     }
+}

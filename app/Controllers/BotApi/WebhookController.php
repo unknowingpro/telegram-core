@@ -6,54 +6,83 @@ namespace App\Controllers\BotApi;
 use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
-use App\Models\UpdateModel;
+use App\Core\TelegramApiException;
+use App\Services\BotApi\UpdateQueue;
 
 /**
- * Webhook controller — receives incoming updates from clients
- * This is the POST endpoint that clients push updates to
+ * Inbound update receiver: POST /webhook/{token}.
+ *
+ * Accepts an externally submitted Update for a bot. The bot token must be valid,
+ * an active webhook must be configured for the bot, and — when the webhook has a
+ * secret_token — the X-Telegram-Bot-Api-Secret-Token header must match it.
+ * Valid updates are queued for the bot (delivered by the webhook worker).
  */
 class WebhookController extends BaseController
 {
-    /**
-     * POST /webhook/{token}
-     * Receives an update payload and queues it for long polling
-     */
+    private const MAX_BODY_BYTES = 1048576; // 1 MiB
+
     public function handle(Request $request, string $token): Response
     {
-        $payload = $request->json();
-
-        if (empty($payload)) {
-            return $this->error('Invalid JSON payload', 400);
+        // Enforce on the bytes actually read, not only on the (optional) Content-Length header.
+        if ($request->rawBodyLength() > self::MAX_BODY_BYTES || (int) $request->header('content-length') > self::MAX_BODY_BYTES) {
+            throw TelegramApiException::badRequest('request body is too large');
         }
 
-        // Verify webhook secret token (if configured)
-        $secretToken = $request->header('x-webhook-secret');
+        $bot = $this->db->table('bot_accounts')->where('token', $token)->first();
+        if (!$bot || !hash_equals((string) $bot['token'], $token)) {
+            throw TelegramApiException::unauthorized();
+        }
+        if (!(int) $bot['is_active'] || (int) ($bot['is_logged_out'] ?? 0)) {
+            throw TelegramApiException::unauthorized();
+        }
 
-        // Determine update type from payload
-        $updateType = 'message';
-        $knownTypes = [
-            'message', 'edited_message', 'channel_post', 'edited_channel_post',
-            'business_connection', 'business_message', 'edited_business_message',
-            'deleted_business_messages', 'message_reaction', 'message_reaction_count',
-            'inline_query', 'chosen_inline_result', 'callback_query',
-            'shipping_query', 'pre_checkout_query', 'purchased_paid_media',
-            'poll', 'poll_answer', 'my_chat_member', 'chat_member',
-            'chat_join_request', 'chat_boost', 'removed_chat_boost',
-        ];
+        $botUserId = (int) $bot['user_id'];
+        $webhook = $this->db->table('webhooks')
+            ->where('user_id', $botUserId)
+            ->where('is_active', 1)
+            ->first();
+        if (!$webhook || trim((string) $webhook['url']) === '') {
+            throw TelegramApiException::forbidden('webhook is not configured for this bot');
+        }
 
-        foreach ($knownTypes as $type) {
-            if (isset($payload[$type])) {
+        $secret = (string) ($webhook['secret_token'] ?? '');
+        if ($secret !== '') {
+            $provided = $request->header('x-telegram-bot-api-secret-token');
+            if ($provided === null) {
+                $provided = $request->header('x-webhook-secret');
+            }
+            if (!is_string($provided) || !hash_equals($secret, $provided)) {
+                throw TelegramApiException::forbidden('invalid secret token');
+            }
+        }
+
+        $contentType = strtolower((string) $request->header('content-type'));
+        if (!str_contains($contentType, 'application/json')) {
+            throw TelegramApiException::badRequest('Content-Type must be application/json');
+        }
+
+        // Throws TelegramApiException::badRequest on malformed JSON.
+        $payload = $request->all();
+        if ($payload === [] || !is_array($payload)) {
+            throw TelegramApiException::badRequest('Invalid JSON payload');
+        }
+
+        $updateType = null;
+        foreach (UpdateQueue::TYPES as $type) {
+            if (array_key_exists($type, $payload)) {
                 $updateType = $type;
                 break;
             }
         }
+        if ($updateType === null) {
+            throw TelegramApiException::badRequest('unknown update type');
+        }
+        if (!is_array($payload[$updateType])) {
+            throw TelegramApiException::badRequest("can't parse {$updateType}: object expected");
+        }
 
-        $userId = (int) hexdec(substr(hash('sha256', $token), 0, 15));
+        (new UpdateQueue($this->db))->push($botUserId, $updateType, $payload[$updateType]);
 
-        // Queue the update
-        $updateModel = new UpdateModel();
-        $updateModel->pushUpdate($userId, $updateType, $payload[$updateType] ?? $payload);
-
-        return $this->ok(true);
+        return Response::ok(true);
     }
 }
