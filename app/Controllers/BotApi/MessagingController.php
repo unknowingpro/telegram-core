@@ -3,1375 +3,1484 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
-use App\Services\MessageService;
+use App\Core\TelegramApiException;
+use App\Services\BotApi\UpdateQueue;
+use App\Services\MessagingService;
 
 /**
- * Messaging controller — handles all message send/edit/delete/reaction methods
- * Mirrors Telegram Bot API messaging methods exactly
+ * Messaging controller — 48 Telegram Bot API 10.5 methods for sending,
+ * forwarding, copying, editing, deleting messages, reactions, polls,
+ * checklists, rich messages, widgets and ephemeral messages.
  */
-class MessagingController extends BaseController
+class MessagingController extends BotApiController
 {
-    private MessageService $messageService;
+    /** Message content types that can carry a caption (editMessageCaption). */
+    private const CAPTION_CONTENT_TYPES = ['animation', 'audio', 'document', 'live_photo', 'paid_media', 'photo', 'video', 'voice'];
+
+    private MessagingService $msg;
 
     public function __construct()
     {
         parent::__construct();
-        $this->messageService = new MessageService();
+        $this->msg = new MessagingService($this->db);
     }
 
-    // ==================== SEND METHODS ====================
+    // ==================================================================
+    // Text message
+    // ==================================================================
 
-    /**
-     * sendMessage — Send text message
-     */
     public function sendMessage(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $text = $this->required($request, 'text');
-            $senderId = $this->getBotId($token);
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
 
-            $result = $this->messageService->sendText($chatId, $senderId, $text, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'entities' => $this->input($request, 'entities'),
-                'link_preview_options' => $this->input($request, 'link_preview_options'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
 
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        [$text, $entities] = $this->msg->parseTextEntities(
+            (string) $request->input('text'),
+            $this->msg->str($request, 'parse_mode'),
+            $this->msg->arrayOrNull($request, 'entities')
+        );
+        if (mb_strlen($text) > 4096) {
+            throw TelegramApiException::badRequest('message is too long');
         }
+        $payload['text'] = $text;
+        if ($entities) {
+            $payload['entities'] = $entities;
+        }
+        $lpo = $request->input('link_preview_options');
+        if (is_array($lpo)) {
+            $payload['link_preview_options'] = $lpo;
+        }
+
+        $row = $this->msg->createMessage($chatId, $botId, 'text', $payload, $options);
+        return $this->ok($this->ser->message($row));
     }
 
-    /**
-     * sendPhoto — Send photo
-     */
+    // ==================================================================
+    // Media messages
+    // ==================================================================
+
     public function sendPhoto(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            // Handle file upload or string file_id
-            $photo = $this->resolveFileUpload($request, 'photo', $senderId);
-            if ($photo === null) {
-                $photo = $this->required($request, 'photo');
-            }
-
-            $result = $this->messageService->sendPhoto($chatId, $senderId, $photo, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'photo', 'photo', 'photo_');
     }
 
-    /**
-     * sendAudio — Send audio file
-     */
     public function sendAudio(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $audio = $this->resolveFileUpload($request, 'audio', $senderId);
-            if ($audio === null) {
-                $audio = $this->required($request, 'audio');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $audio, 'audio', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'duration' => $this->intInput($request, 'duration'),
-                'performer' => $this->input($request, 'performer'),
-                'title' => $this->input($request, 'title'),
-                'thumbnail' => $this->input($request, 'thumbnail'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'duration' => $this->intInput($request, 'duration'),
-                    'performer' => $this->input($request, 'performer'),
-                    'title' => $this->input($request, 'title'),
-                    'thumbnail' => $this->input($request, 'thumbnail'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'audio', 'audio', 'audio_');
     }
 
-    /**
-     * sendDocument — Send document
-     */
     public function sendDocument(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $document = $this->resolveFileUpload($request, 'document', $senderId);
-            if ($document === null) {
-                $document = $this->required($request, 'document');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $document, 'document', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'disable_content_type_detection' => $this->boolInput($request, 'disable_content_type_detection'),
-                'thumbnail' => $this->input($request, 'thumbnail'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'thumbnail' => $this->input($request, 'thumbnail'),
-                    'disable_content_type_detection' => $this->boolInput($request, 'disable_content_type_detection'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'document', 'document', 'document_');
     }
 
-    /**
-     * sendVideo — Send video
-     */
     public function sendVideo(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $video = $this->resolveFileUpload($request, 'video', $senderId);
-            if ($video === null) {
-                $video = $this->required($request, 'video');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $video, 'video', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'duration' => $this->intInput($request, 'duration'),
-                    'width' => $this->intInput($request, 'width'),
-                    'height' => $this->intInput($request, 'height'),
-                    'thumbnail' => $this->input($request, 'thumbnail'),
-                    'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                    'supports_streaming' => $this->boolInput($request, 'supports_streaming'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'video', 'video', 'video_');
     }
 
-    /**
-     * sendAnimation — Send animation (GIF)
-     */
     public function sendAnimation(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $animation = $this->resolveFileUpload($request, 'animation', $senderId);
-            if ($animation === null) {
-                $animation = $this->required($request, 'animation');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $animation, 'animation', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'duration' => $this->intInput($request, 'duration'),
-                    'width' => $this->intInput($request, 'width'),
-                    'height' => $this->intInput($request, 'height'),
-                    'thumbnail' => $this->input($request, 'thumbnail'),
-                    'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'animation', 'animation', 'animation_');
     }
 
-    /**
-     * sendVoice — Send voice audio
-     */
     public function sendVoice(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $voice = $this->resolveFileUpload($request, 'voice', $senderId);
-            if ($voice === null) {
-                $voice = $this->required($request, 'voice');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $voice, 'voice', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'duration' => $this->intInput($request, 'duration'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'voice', 'voice', 'voice_');
     }
 
-    /**
-     * sendVideoNote — Send video note (round video)
-     */
     public function sendVideoNote(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $videoNote = $this->resolveFileUpload($request, 'video_note', $senderId);
-            if ($videoNote === null) {
-                $videoNote = $this->required($request, 'video_note');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $videoNote, 'video_note', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'duration' => $this->intInput($request, 'duration'),
-                    'length' => $this->intInput($request, 'length'),
-                    'thumbnail' => $this->input($request, 'thumbnail'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'video_note', 'video_note', 'video_note_');
     }
 
-    /**
-     * sendLocation — Send geographic location
-     */
-    public function sendLocation(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $latitude = (float) $this->required($request, 'latitude');
-            $longitude = (float) $this->required($request, 'longitude');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->sendLocation($chatId, $senderId, $latitude, $longitude, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'horizontal_accuracy' => (float) $this->input($request, 'horizontal_accuracy', 0),
-                'live_period' => $this->intInput($request, 'live_period'),
-                'heading' => $this->intInput($request, 'heading'),
-                'proximity_alert_radius' => $this->intInput($request, 'proximity_alert_radius'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendVenue — Send venue information
-     */
-    public function sendVenue(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $latitude = (float) $this->required($request, 'latitude');
-            $longitude = (float) $this->required($request, 'longitude');
-            $title = $this->required($request, 'title');
-            $address = $this->required($request, 'address');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->sendVenue($chatId, $senderId, $latitude, $longitude, $title, $address, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'foursquare_id' => $this->input($request, 'foursquare_id'),
-                'foursquare_type' => $this->input($request, 'foursquare_type'),
-                'google_place_id' => $this->input($request, 'google_place_id'),
-                'google_place_type' => $this->input($request, 'google_place_type'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendContact — Send phone contact
-     */
-    public function sendContact(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $phoneNumber = $this->required($request, 'phone_number');
-            $firstName = $this->required($request, 'first_name');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->sendContact($chatId, $senderId, $phoneNumber, $firstName, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'last_name' => $this->input($request, 'last_name'),
-                'vcard' => $this->input($request, 'vcard'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendDice — Send a dice (random emoji value)
-     */
-    public function sendDice(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->sendDice($chatId, $senderId, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'emoji' => $this->input($request, 'emoji', '🎲'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendPoll — Send a poll
-     */
-    public function sendPoll(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $question = $this->required($request, 'question');
-            $optionsRaw = $this->required($request, 'options');
-            $senderId = $this->getBotId($token);
-
-            $options = is_string($optionsRaw) ? json_decode($optionsRaw, true) : $optionsRaw;
-
-            $result = $this->messageService->sendPoll($chatId, $senderId, $question, $options, [
-                // Basic poll options
-                'is_anonymous' => $this->boolInput($request, 'is_anonymous', true),
-                'type' => $this->input($request, 'type', 'regular'),
-                'allows_multiple_answers' => $this->boolInput($request, 'allows_multiple_answers'),
-                'correct_option_id' => $this->intInput($request, 'correct_option_id'),
-                'correct_option_ids' => $this->input($request, 'correct_option_ids'),
-                'explanation' => $this->input($request, 'explanation'),
-                'explanation_parse_mode' => $this->input($request, 'explanation_parse_mode'),
-                'explanation_media' => $this->input($request, 'explanation_media'),
-                'open_period' => $this->intInput($request, 'open_period'),
-                'close_date' => $this->intInput($request, 'close_date'),
-                'is_closed' => $this->boolInput($request, 'is_closed'),
-
-                // Question-level formatting
-                'question_parse_mode' => $this->input($request, 'question_parse_mode'),
-                'question_entities' => $this->input($request, 'question_entities'),
-
-                // Advanced poll features
-                'allows_revoting' => $this->boolInput($request, 'allows_revoting'),
-                'shuffle_options' => $this->boolInput($request, 'shuffle_options'),
-                'allow_adding_options' => $this->boolInput($request, 'allow_adding_options'),
-                'hide_results_until_closes' => $this->boolInput($request, 'hide_results_until_closes'),
-                'members_only' => $this->boolInput($request, 'members_only'),
-                'country_codes' => $this->input($request, 'country_codes'),
-
-                // Description
-                'description' => $this->input($request, 'description'),
-                'description_parse_mode' => $this->input($request, 'description_parse_mode'),
-                'description_entities' => $this->input($request, 'description_entities'),
-
-                // Media attachment option
-                'media' => $this->input($request, 'media'),
-
-                // Messaging options
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendChatAction — Send chat action (typing indicator)
-     */
-    public function sendChatAction(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $action = $this->required($request, 'action');
-
-            $this->messageService->sendChatAction($chatId, $action);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * sendMediaGroup — Send a group of photos/videos
-     */
-    public function sendMediaGroup(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $mediaRaw = $this->required($request, 'media');
-            $senderId = $this->getBotId($token);
-
-            $media = is_string($mediaRaw) ? json_decode($mediaRaw, true) : $mediaRaw;
-
-            // Process file uploads within the media group
-            foreach ($media as $i => $item) {
-                $field = 'media_' . $i . '_file';
-                $uploaded = $this->resolveFileUpload($request, $field, $senderId);
-                if ($uploaded !== null) {
-                    $media[$i]['media'] = $uploaded;
-                } elseif (isset($item['media'])) {
-                    $attachResult = $this->resolveFileUpload($request, $item['media'], $senderId);
-                    if ($attachResult !== null) {
-                        $media[$i]['media'] = $attachResult;
-                    }
-                }
-            }
-
-            $result = $this->messageService->sendMediaGroup($chatId, $senderId, $media, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    // ==================== FORWARD & COPY METHODS ====================
-
-    /**
-     * forwardMessage — Forward a message
-     */
-    public function forwardMessage(Request $request, string $token): Response
-    {
-        try {
-            $fromChatId = $this->required($request, 'from_chat_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->forwardMessage($fromChatId, $chatId, $messageId, $senderId, [
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-            ]);
-
-            if (!$result) {
-                return $this->error('Message not found', 404);
-            }
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * forwardMessages — Forward multiple messages
-     */
-    public function forwardMessages(Request $request, string $token): Response
-    {
-        try {
-            $fromChatId = $this->required($request, 'from_chat_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageIdsRaw = $this->required($request, 'message_ids');
-            $senderId = $this->getBotId($token);
-
-            $messageIds = is_string($messageIdsRaw) ? json_decode($messageIdsRaw, true) : $messageIdsRaw;
-
-            $result = $this->messageService->forwardMessages($fromChatId, $chatId, $messageIds, $senderId, [
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * copyMessage — Copy a message (no forward header)
-     */
-    public function copyMessage(Request $request, string $token): Response
-    {
-        try {
-            $fromChatId = $this->required($request, 'from_chat_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->copyMessage($fromChatId, $chatId, $messageId, $senderId, [
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            if (!$result) {
-                return $this->error('Message not found', 404);
-            }
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * copyMessages — Copy multiple messages
-     */
-    public function copyMessages(Request $request, string $token): Response
-    {
-        try {
-            $fromChatId = $this->required($request, 'from_chat_id');
-            $chatId = $this->required($request, 'chat_id');
-            $messageIdsRaw = $this->required($request, 'message_ids');
-            $senderId = $this->getBotId($token);
-
-            $messageIds = is_string($messageIdsRaw) ? json_decode($messageIdsRaw, true) : $messageIdsRaw;
-
-            $result = $this->messageService->copyMessages($fromChatId, $chatId, $messageIds, $senderId, [
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    // ==================== EDIT METHODS ====================
-
-    /**
-     * Resolve message target: supports both (chat_id + message_id) and inline_message_id.
-     * Returns [chatId, messageId] or throws if neither is provided.
-     */
-    private function resolveMessageTarget(Request $request): array
-    {
-        $inlineMessageId = $this->input($request, 'inline_message_id');
-        if ($inlineMessageId !== null) {
-            // Inline messages use a composite ID — decode it
-            $parts = explode(':', $inlineMessageId, 3);
-            return [
-                $parts[0] ?? 0,
-                $parts[1] ?? 0,
-            ];
-        }
-
-        return [
-            $this->required($request, 'chat_id'),
-            $this->required($request, 'message_id'),
-        ];
-    }
-
-    /**
-     * Get common optional messaging parameters for edit methods
-     */
-    private function getEditOptions(Request $request): array
-    {
-        return [
-            'business_connection_id' => $this->input($request, 'business_connection_id'),
-            'inline_message_id' => $this->input($request, 'inline_message_id'),
-        ];
-    }
-
-    /**
-     * Global optional parameters applicable to all send/forward/copy methods.
-     * Merged into every send* method's options array.
-     */
-    private function getSendGlobals(Request $request): array
-    {
-        return [
-            'business_connection_id' => $this->input($request, 'business_connection_id'),
-            'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-            'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-            'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-            'message_effect_id' => $this->input($request, 'message_effect_id'),
-            'reply_parameters' => $this->input($request, 'reply_parameters'),
-            'disable_notification' => $this->boolInput($request, 'disable_notification'),
-            'protect_content' => $this->boolInput($request, 'protect_content'),
-            'message_thread_id' => $this->input($request, 'message_thread_id'),
-        ];
-    }
-
-    /**
-     * editMessageText — Edit text message
-     */
-    public function editMessageText(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-            $text = $this->required($request, 'text');
-
-            $result = $this->messageService->editText($chatId, $messageId, $text, [
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'entities' => $this->input($request, 'entities'),
-                'link_preview_options' => $this->input($request, 'link_preview_options'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * editMessageCaption — Edit caption
-     */
-    public function editMessageCaption(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-
-            $result = $this->messageService->editCaption($chatId, $messageId, $this->input($request, 'caption'), [
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * editMessageMedia — Edit media
-     */
-    public function editMessageMedia(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-            $mediaRaw = $this->required($request, 'media');
-
-            $media = is_string($mediaRaw) ? json_decode($mediaRaw, true) : $mediaRaw;
-
-            $result = $this->messageService->editMedia($chatId, $messageId, $media, [
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * editMessageReplyMarkup — Edit reply markup
-     */
-    public function editMessageReplyMarkup(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-            $replyMarkup = $this->input($request, 'reply_markup');
-
-            $result = $this->messageService->editReplyMarkup(
-                $chatId,
-                $messageId,
-                is_string($replyMarkup) ? json_decode($replyMarkup, true) : $replyMarkup
-            );
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * editMessageLiveLocation — Edit live location
-     */
-    public function editMessageLiveLocation(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-            $latitude = (float) $this->required($request, 'latitude');
-            $longitude = (float) $this->required($request, 'longitude');
-
-            $result = $this->messageService->editLiveLocation($chatId, $messageId, $latitude, $longitude, [
-                'live_period' => $this->intInput($request, 'live_period'),
-                'heading' => $this->intInput($request, 'heading'),
-                'proximity_alert_radius' => $this->intInput($request, 'proximity_alert_radius'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * stopMessageLiveLocation — Stop live location
-     */
-    public function stopMessageLiveLocation(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-
-            $result = $this->messageService->stopLiveLocation($chatId, $messageId, [
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * stopPoll — Stop a poll
-     */
-    public function stopPoll(Request $request, string $token): Response
-    {
-        try {
-            [$chatId, $messageId] = $this->resolveMessageTarget($request);
-
-            // Find the message and mark poll as closed
-            $this->messageService->editText($chatId, $messageId, '', []);
-            return $this->ok([
-                'id' => (string) $messageId,
-                'question' => '',
-                'options' => [],
-                'is_closed' => true,
-                'is_anonymous' => true,
-                'type' => 'regular',
-                'allows_multiple_answers' => false,
-                'total_voter_count' => 0,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    // ==================== DELETE METHODS ====================
-
-    /**
-     * deleteMessage — Delete a message
-     */
-    public function deleteMessage(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-
-            $this->messageService->deleteMessage($chatId, $messageId);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * deleteMessages — Delete multiple messages
-     */
-    public function deleteMessages(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageIdsRaw = $this->required($request, 'message_ids');
-
-            $messageIds = is_string($messageIdsRaw) ? json_decode($messageIdsRaw, true) : $messageIdsRaw;
-
-            $this->messageService->deleteMessages($chatId, $messageIds);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    // ==================== REACTION METHODS ====================
-
-    /**
-     * setMessageReaction — Set reaction on a message
-     */
-    public function setMessageReaction(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-            $reactionRaw = $this->input($request, 'reaction');
-            $isBig = $this->boolInput($request, 'is_big');
-
-            $reaction = is_string($reactionRaw) ? json_decode($reactionRaw, true) : $reactionRaw;
-
-            $this->messageService->setReaction($chatId, $messageId, $reaction, $isBig);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * deleteMessageReaction — Remove a reaction
-     */
-    public function deleteMessageReaction(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-
-            $this->messageService->deleteReaction($chatId, $messageId, $this->getBotId($token));
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * deleteAllMessageReactions — Remove all reactions
-     */
-    public function deleteAllMessageReactions(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-
-            $this->messageService->deleteAllReactions($chatId, $messageId);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    // ==================== ADDITIONAL SEND METHODS ====================
-
-    /**
-     * sendSticker — Send sticker
-     */
     public function sendSticker(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
-
-            $sticker = $this->resolveFileUpload($request, 'sticker', $senderId);
-            if ($sticker === null) {
-                $sticker = $this->required($request, 'sticker');
-            }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $sticker, 'sticker', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'media_data' => [
-                    'emoji' => $this->input($request, 'emoji'),
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->sendMedia($request, 'sticker', 'sticker', 'sticker_');
     }
 
-    /**
-     * sendLivePhoto — Send live photo (motion photo)
-     */
     public function sendLivePhoto(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderId = $this->getBotId($token);
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
 
-            $photo = $this->resolveFileUpload($request, 'photo', $senderId);
-            if ($photo === null) {
-                $photo = $this->required($request, 'photo');
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $input = $request->all();
+        $input['live_photo'] = $request->input('live_photo');
+        $input['photo'] = $request->input('photo');
+        $this->mergeExtraFiles($input, $request);
+
+        $built = $this->msg->buildMediaContent('live_photo', $input, $request, $botId);
+        $this->applyCaptionFields($payload, $built);
+        $payload['content_data'] = $built['content_data'];
+
+        $row = $this->msg->createMessage($chatId, $botId, 'live_photo', $payload, $options);
+        return $this->ok($this->ser->message($row));
+    }
+
+    private function sendMedia(Request $request, string $field, string $type, string $prefix): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $input = $request->all();
+        $input['media'] = $request->input($field);
+        $this->mergeExtraFiles($input, $request);
+        if ($type === 'sticker') {
+            $emoji = $this->msg->str($request, 'emoji');
+            if ($emoji !== null) {
+                $input['emoji'] = $emoji;
             }
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $photo, 'live_photo', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'has_spoiler' => $this->boolInput($request, 'has_spoiler'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
         }
+
+        $built = $this->msg->buildMediaContent($type, $input, $request, $botId);
+        $this->applyCaptionFields($payload, $built);
+        $payload['content_data'] = $built['content_data'];
+
+        $row = $this->msg->createMessage($chatId, $botId, $built['content_type'], $payload, $options);
+        return $this->ok($this->ser->message($row));
     }
 
-    /**
-     * sendPaidMedia — Send paid media (requires Telegram Star)
-     */
-    public function sendPaidMedia(Request $request, string $token): Response
+    private function mergeExtraFiles(array &$input, Request $request): void
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $mediaRaw = $this->required($request, 'media');
-            $senderId = $this->getBotId($token);
-
-            $media = is_string($mediaRaw) ? json_decode($mediaRaw, true) : $mediaRaw;
-
-            // Process file uploads in the media array
-            foreach ($media as $i => $item) {
-                $field = 'media_' . $i . '_file';
-                $uploaded = $this->resolveFileUpload($request, $field, $senderId);
-                if ($uploaded !== null) {
-                    $media[$i]['media'] = $uploaded;
-                } elseif (isset($item['media'])) {
-                    // Check attach:// protocol
-                    $attachResult = $this->resolveFileUpload($request, $item['media'], $senderId);
-                    if ($attachResult !== null) {
-                        $media[$i]['media'] = $attachResult;
-                    }
-                }
+        foreach (['thumbnail', 'cover'] as $field) {
+            if ((!isset($input[$field]) || $input[$field] === '') && $request->has($field)) {
+                $input[$field] = $request->input($field);
             }
-
-            $starCount = (int) $this->input($request, 'star_count', 1);
-            $payload = $this->input($request, 'payload');
-
-            $result = $this->messageService->sendMedia($chatId, $senderId, $media[0]['media'] ?? $media['media'] ?? '', 'paid_media', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'caption' => $this->input($request, 'caption'),
-                'parse_mode' => $this->input($request, 'parse_mode'),
-                'caption_entities' => $this->input($request, 'caption_entities'),
-                'show_caption_above_media' => $this->boolInput($request, 'show_caption_above_media'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-                'payload' => $payload,
-                'media_data' => [
-                    'star_count' => $starCount,
-                    'media_items' => $media,
-                    'payload' => $payload,
-                ],
-            ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
         }
     }
 
-    /**
-     * sendMessageDraft — Save a message as draft (without notifying users)
-     */
-    public function sendMessageDraft(Request $request, string $token): Response
+    private function applyCaptionFields(array &$payload, array $built): void
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $text = $this->required($request, 'text');
-            $senderId = $this->getBotId($token);
-
-            $result = $this->messageService->sendText($chatId, $senderId, $text, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'parse_mode' => $this->input($request, 'parse_mode', 'MarkdownV2'),
-                'entities' => $this->input($request, 'entities'),
-                'link_preview_options' => $this->input($request, 'link_preview_options'),
-                'disable_notification' => true,
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            // Mark as draft
-            $this->db->table('messages')
-                ->where('id', $result['message_id'])
-                ->update([
-                    'content_type' => 'draft',
-                    'content_data' => json_encode([
-                        'is_draft' => true,
-                        'original_text' => $text,
-                        'entities' => $this->input($request, 'entities'),
-                        'link_preview_options' => $this->input($request, 'link_preview_options'),
-                    ]),
-                ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        if (($built['caption'] ?? null) !== null) {
+            $payload['caption'] = $built['caption'];
+            if (!empty($built['caption_entities'])) {
+                $payload['caption_entities'] = $built['caption_entities'];
+            }
+        }
+        if (!empty($built['show_caption_above_media'])) {
+            $payload['show_caption_above_media'] = true;
+        }
+        if (!empty($built['has_media_spoiler'])) {
+            $payload['has_media_spoiler'] = true;
         }
     }
 
-    /**
-     * sendRichMessage — Send rich message with inline layout
-     */
-    public function sendRichMessage(Request $request, string $token): Response
+    // ==================================================================
+    // Location / venue / contact / dice / chat action
+    // ==================================================================
+
+    public function sendLocation(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $bodyRaw = $this->required($request, 'body');
-            $senderId = $this->getBotId($token);
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
 
-            $body = is_string($bodyRaw) ? json_decode($bodyRaw, true) : $bodyRaw;
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
 
-            $result = $this->messageService->sendText($chatId, $senderId, '', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            // Update content_type to rich_message
-            $this->db->table('messages')
-                ->where('id', $result['message_id'])
-                ->update([
-                    'content_type' => 'rich_message',
-                    'content_data' => json_encode([
-                        'body' => $body,
-                        'style' => $this->input($request, 'style', 'card'),
-                        'background_color' => $this->input($request, 'background_color'),
-                        'header' => $this->input($request, 'header'),
-                        'footer' => $this->input($request, 'footer'),
-                    ]),
-                ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $location = [
+            'latitude' => (float) $request->input('latitude'),
+            'longitude' => (float) $request->input('longitude'),
+        ];
+        if ($request->has('horizontal_accuracy')) {
+            $location['horizontal_accuracy'] = (float) $request->input('horizontal_accuracy');
         }
+        if ($request->has('live_period')) {
+            $lp = (int) $request->input('live_period');
+            if ($lp < 60 || $lp > 86400) {
+                throw TelegramApiException::badRequest('live_period must be between 60 and 86400 seconds');
+            }
+            $location['live_period'] = $lp;
+        }
+        if ($request->has('heading')) {
+            $heading = (int) $request->input('heading');
+            if ($heading < 1 || $heading > 360) {
+                throw TelegramApiException::badRequest('heading must be between 1 and 360');
+            }
+            $location['heading'] = $heading;
+        }
+        if ($request->has('proximity_alert_radius')) {
+            $location['proximity_alert_radius'] = (int) $request->input('proximity_alert_radius');
+        }
+        $payload['content_data'] = $location;
+
+        $row = $this->msg->createMessage($chatId, $botId, 'location', $payload, $options);
+        return $this->ok($this->ser->message($row));
     }
 
-    /**
-     * editMessageChecklist — Edit checklist message
-     */
-    public function editMessageChecklist(Request $request, string $token): Response
+    public function sendVenue(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageId = $this->required($request, 'message_id');
-            $itemsRaw = $this->required($request, 'items');
-            $items = is_string($itemsRaw) ? json_decode($itemsRaw, true) : $itemsRaw;
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
 
-            $this->db->table('messages')
-                ->where('id', $messageId)
-                ->where('chat_id', $chatId)
-                ->update([
-                    'content_data' => json_encode([
-                        'items' => $items,
-                        'updated_at' => time(),
-                    ]),
-                    'edit_date' => date('Y-m-d H:i:s'),
-                ]);
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
 
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $venue = [
+            'location' => [
+                'latitude' => (float) $request->input('latitude'),
+                'longitude' => (float) $request->input('longitude'),
+            ],
+            'title' => (string) $request->input('title'),
+            'address' => (string) $request->input('address'),
+        ];
+        foreach (['foursquare_id', 'foursquare_type', 'google_place_id', 'google_place_type'] as $field) {
+            $v = $this->msg->str($request, $field);
+            if ($v !== null) {
+                $venue[$field] = $v;
+            }
         }
+        $payload['content_data'] = $venue;
+
+        $row = $this->msg->createMessage($chatId, $botId, 'venue', $payload, $options);
+        return $this->ok($this->ser->message($row));
     }
 
-    /**
-     * sendChecklist — Send checklist
-     */
+    public function sendContact(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $contact = [
+            'phone_number' => (string) $request->input('phone_number'),
+            'first_name' => (string) $request->input('first_name'),
+        ];
+        $lastName = $this->msg->str($request, 'last_name');
+        if ($lastName !== null) {
+            $contact['last_name'] = $lastName;
+        }
+        $vcard = $this->msg->str($request, 'vcard');
+        if ($vcard !== null) {
+            $contact['vcard'] = $vcard;
+        }
+        $payload['content_data'] = $contact;
+
+        $row = $this->msg->createMessage($chatId, $botId, 'contact', $payload, $options);
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function sendDice(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $emoji = $this->msg->str($request, 'emoji') ?? '🎲';
+        $maxima = ['🎲' => 6, '🎯' => 6, '🏀' => 5, '⚽' => 5, '🎳' => 6, '🎰' => 64];
+        if (!isset($maxima[$emoji])) {
+            throw TelegramApiException::badRequest('unsupported dice');
+        }
+        $payload['content_data'] = ['emoji' => $emoji, 'value' => random_int(1, $maxima[$emoji])];
+
+        $row = $this->msg->createMessage($chatId, $botId, 'dice', $payload, $options);
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function sendChatAction(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $action = (string) $request->input('action');
+        $valid = [
+            'typing', 'upload_photo', 'record_video', 'upload_video', 'record_voice', 'upload_voice',
+            'upload_document', 'choose_sticker', 'find_location', 'record_video_note', 'upload_video_note',
+        ];
+        if (!in_array($action, $valid, true)) {
+            throw TelegramApiException::badRequest('wrong action');
+        }
+        $thread = $this->msg->intVal($request, 'message_thread_id');
+        // Chat actions are transient; nothing is persisted. Membership was verified above.
+        return $this->ok(true);
+    }
+
+    // ==================================================================
+    // Polls / checklists / rich messages / drafts
+    // ==================================================================
+
+    public function sendPoll(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $built = $this->msg->buildPoll($request->all(), $chatId);
+        $payload['content_data'] = $built['poll'];
+
+        $row = $this->msg->createMessage($chatId, $botId, 'poll', $payload, $options);
+        $this->db->table('polls')->where('id', $built['poll_id'])->update(['message_id' => $row['id']]);
+
+        return $this->ok($this->ser->message($row));
+    }
+
     public function sendChecklist(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $title = $this->required($request, 'title');
-            $itemsRaw = $this->required($request, 'items');
-            $senderId = $this->getBotId($token);
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
 
-            $items = is_string($itemsRaw) ? json_decode($itemsRaw, true) : $itemsRaw;
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+        $payload['content_data'] = $this->msg->buildChecklist($request->input('checklist'));
 
-            $result = $this->messageService->sendText($chatId, $senderId, $title, [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'reply_to_message_id' => $this->input($request, 'reply_to_message_id'),
-                'disable_notification' => $this->boolInput($request, 'disable_notification'),
-                'protect_content' => $this->boolInput($request, 'protect_content'),
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-                'reply_markup' => $this->input($request, 'reply_markup'),
-            ]);
-
-            // Update content_type to checklist
-            $this->db->table('messages')
-                ->where('id', $result['message_id'])
-                ->update([
-                    'content_type' => 'checklist',
-                    'content_data' => json_encode([
-                        'title' => $title,
-                        'items' => $items,
-                        'header' => $this->input($request, 'header'),
-                        'footer' => $this->input($request, 'footer'),
-                        'allow_multiple_answers' => $this->boolInput($request, 'allow_multiple_answers'),
-                    ]),
-                ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        $row = $this->msg->createMessage($chatId, $botId, 'checklist', $payload, $options);
+        return $this->ok($this->ser->message($row));
     }
 
-    /**
-     * sendRichMessageDraft — Send rich message draft
-     */
+    public function sendRichMessage(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->msg->resolveSendChat($request, $botId);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+        $payload['content_data'] = $this->msg->buildRichMessage($request->input('rich_message'));
+
+        $row = $this->msg->createMessage($chatId, $botId, 'rich_message', $payload, $options);
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function sendMessageDraft(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chatId = (int) $request->input('chat_id');
+        $chat = $this->requireChat($chatId);
+        $this->access->requireBotMember($chat, $botId);
+
+        $draftId = (int) $request->input('draft_id');
+        if ($draftId === 0) {
+            throw TelegramApiException::badRequest('draft_id must be non-zero');
+        }
+        $text = $request->input('text');
+        if (!is_string($text) || trim($text) === '') {
+            throw TelegramApiException::badRequest('message text is empty');
+        }
+        [$parsed, $entities] = $this->msg->parseTextEntities(
+            $text,
+            $this->msg->str($request, 'parse_mode'),
+            $this->msg->arrayOrNull($request, 'entities')
+        );
+        if (mb_strlen($parsed) > 4096) {
+            throw TelegramApiException::badRequest('message is too long');
+        }
+        // Drafts are ephemeral client-side previews; nothing is persisted as a message.
+        return $this->ok(true);
+    }
+
     public function sendRichMessageDraft(Request $request, string $token): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $bodyRaw = $this->required($request, 'body');
-            $senderId = $this->getBotId($token);
+        $botId = $this->botUserId($request);
+        $chatId = (int) $request->input('chat_id');
+        $chat = $this->requireChat($chatId);
+        $this->access->requireBotMember($chat, $botId);
 
-            $body = is_string($bodyRaw) ? json_decode($bodyRaw, true) : $bodyRaw;
-
-            $result = $this->messageService->sendText($chatId, $senderId, '', [
-                'business_connection_id' => $this->input($request, 'business_connection_id'),
-                'direct_messages_topic_id' => $this->input($request, 'direct_messages_topic_id'),
-                'suggested_post_parameters' => $this->input($request, 'suggested_post_parameters'),
-                'message_thread_id' => $this->input($request, 'message_thread_id'),
-                'disable_notification' => true,
-                'allow_paid_broadcast' => $this->boolInput($request, 'allow_paid_broadcast'),
-                'message_effect_id' => $this->input($request, 'message_effect_id'),
-                'reply_parameters' => $this->input($request, 'reply_parameters'),
-            ]);
-
-            $this->db->table('messages')
-                ->where('id', $result['message_id'])
-                ->update([
-                    'content_type' => 'rich_message',
-                    'content_data' => json_encode([
-                        'body' => $body,
-                        'is_draft' => true,
-                        'style' => $this->input($request, 'style', 'card'),
-                    ]),
-                ]);
-
-            return $this->ok($result);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        if ((int) $request->input('draft_id') === 0) {
+            throw TelegramApiException::badRequest('draft_id must be non-zero');
         }
+        $this->msg->buildRichMessage($request->input('rich_message'));
+        return $this->ok(true);
     }
 
+    // ==================================================================
+    // Media groups / paid media
+    // ==================================================================
+
+    public function sendMediaGroup(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $items = $request->input('media');
+        if (!is_array($items) || count($items) < 2 || count($items) > 10) {
+            throw TelegramApiException::badRequest('media group must contain 2-10 items');
+        }
+
+        $groupId = 'mg_' . bin2hex(random_bytes(8));
+        $rows = [];
+        foreach (array_values($items) as $item) {
+            if (!is_array($item) || empty($item['type']) || !isset($item['media'])) {
+                throw TelegramApiException::badRequest("can't parse media");
+            }
+            $type = strtolower((string) $item['type']);
+            if (!in_array($type, ['photo', 'video', 'audio', 'document', 'live_photo'], true)) {
+                throw TelegramApiException::badRequest("can't parse media: unsupported type \"{$type}\"");
+            }
+            $built = $this->msg->buildMediaContent($type, $item, $request, $botId);
+
+            $p = $payload;
+            $p['media_group_id'] = $groupId;
+            $p['content_data'] = $built['content_data'];
+            $this->applyCaptionFields($p, $built);
+
+            $rows[] = $this->msg->createMessage($chatId, $botId, $built['content_type'], $p, $options);
+        }
+
+        return $this->ok(array_map(fn (array $row): array => $this->ser->message($row), $rows));
     }
+
+    public function sendPaidMedia(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $starCount = (int) $request->input('star_count');
+        if ($starCount < 1) {
+            throw TelegramApiException::badRequest('star_count must be positive');
+        }
+        $items = $request->input('media');
+        if (!is_array($items) || count($items) < 1 || count($items) > 10) {
+            throw TelegramApiException::badRequest('media must contain 1-10 items');
+        }
+
+        $mapping = ['photo' => 'paid_photo', 'video' => 'paid_video', 'live_photo' => 'paid_live_photo'];
+        $paidMedia = [];
+        foreach (array_values($items) as $item) {
+            if (!is_array($item) || empty($item['type']) || !isset($item['media'])) {
+                throw TelegramApiException::badRequest("can't parse media");
+            }
+            $type = strtolower((string) $item['type']);
+            if (!isset($mapping[$type])) {
+                throw TelegramApiException::badRequest("can't parse media: unsupported paid media type \"{$type}\"");
+            }
+            $built = $this->msg->buildMediaContent($mapping[$type], $item, $request, $botId);
+            $paidMedia[] = $built['content_data'];
+        }
+
+        // Charge the bot's star balance atomically.
+        $this->db->transaction(function ($db) use ($botId, $starCount): void {
+            $bot = $db->table('bot_accounts')->where('user_id', $botId)->first();
+            if (!$bot || (int) $bot['star_balance'] < $starCount) {
+                throw TelegramApiException::badRequest('not enough stars');
+            }
+            $db->table('bot_accounts')->where('user_id', $botId)->update([
+                'star_balance' => (int) $bot['star_balance'] - $starCount,
+            ]);
+            $db->table('star_transactions')->insert([
+                'user_id' => $botId,
+                'amount' => -$starCount,
+                'type' => 'paid_media',
+                'source' => 'paid_media',
+                'description' => 'Paid media message',
+                'created_at' => now(),
+            ]);
+        });
+
+        $payload['content_data'] = ['star_count' => $starCount, 'paid_media' => $paidMedia];
+        $payload['is_paid_post'] = true;
+        $payload['paid_star_count'] = $starCount;
+
+        if ($request->has('caption') && $request->input('caption') !== null) {
+            [$caption, $captionEntities] = $this->msg->parseTextEntities(
+                (string) $request->input('caption'),
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'caption_entities')
+            );
+            if (mb_strlen($caption) > 1024) {
+                throw TelegramApiException::badRequest('message caption is too long');
+            }
+            $payload['caption'] = $caption;
+            if ($captionEntities) {
+                $payload['caption_entities'] = $captionEntities;
+            }
+        }
+        if ($this->msg->boolVal($request, 'show_caption_above_media')) {
+            $payload['show_caption_above_media'] = true;
+        }
+
+        $row = $this->msg->createMessage($chatId, $botId, 'paid_media', $payload, $options);
+        return $this->ok($this->ser->message($row));
+    }
+
+    // ==================================================================
+    // Forward / copy
+    // ==================================================================
+
+    private function loadForwardSource(Request $request, int $botId, bool $blockProtected): array
+    {
+        $fromChat = $this->requireChat($this->chatId($request, 'from_chat_id'));
+        $this->access->requireBotMember($fromChat, $botId);
+        $messageId = $this->intParam($request, 'message_id') ?? 0;
+        $source = $this->requireMessage((int) $fromChat['id'], $messageId, 'message to forward not found');
+        if ($blockProtected && !empty($source['has_protected_content'])) {
+            throw TelegramApiException::badRequest("message can't be forwarded");
+        }
+        return $source;
+    }
+
+    public function forwardMessage(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $source = $this->loadForwardSource($request, $botId, true);
+        $toChat = $this->requireBotChat($request);
+
+        $row = $this->msg->forwardOne($source, (int) $toChat['id'], $botId, $request);
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function forwardMessages(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $fromChat = $this->requireChat($this->chatId($request, 'from_chat_id'));
+        $this->access->requireBotMember($fromChat, $botId);
+        $toChat = $this->requireBotChat($request);
+
+        $ids = $request->input('message_ids');
+        if (!is_array($ids) || $ids === [] || count($ids) > 100) {
+            throw TelegramApiException::badRequest('message_ids must contain 1-100 ids');
+        }
+
+        $sources = [];
+        foreach (array_values($ids) as $id) {
+            $source = $this->requireMessage((int) $fromChat['id'], (int) $id, 'message to forward not found');
+            if (!empty($source['has_protected_content'])) {
+                throw TelegramApiException::badRequest("message can't be forwarded");
+            }
+            $sources[] = $source;
+        }
+
+        $result = [];
+        foreach ($sources as $source) {
+            $row = $this->msg->forwardOne($source, (int) $toChat['id'], $botId, $request);
+            $result[] = $this->ser->messageId($row);
+        }
+        return $this->ok($result);
+    }
+
+    public function copyMessage(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $source = $this->loadForwardSource($request, $botId, false);
+        $toChat = $this->requireBotChat($request);
+
+        $override = [
+            'caption' => $request->has('caption') ? $request->input('caption') : null,
+            'parse_mode' => $this->msg->str($request, 'parse_mode'),
+            'caption_entities' => $this->msg->arrayOrNull($request, 'caption_entities'),
+            'show_caption_above_media' => $request->has('show_caption_above_media') ? $this->msg->boolVal($request, 'show_caption_above_media') : null,
+        ];
+        if (!$request->has('caption')) {
+            unset($override['caption']);
+        }
+
+        $row = $this->msg->copyOne($source, (int) $toChat['id'], $botId, $request, false, $override);
+        return $this->ok($this->ser->messageId($row));
+    }
+
+    public function copyMessages(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $fromChat = $this->requireChat($this->chatId($request, 'from_chat_id'));
+        $this->access->requireBotMember($fromChat, $botId);
+        $toChat = $this->requireBotChat($request);
+
+        $ids = $request->input('message_ids');
+        if (!is_array($ids) || $ids === [] || count($ids) > 100) {
+            throw TelegramApiException::badRequest('message_ids must contain 1-100 ids');
+        }
+        $removeCaption = $this->msg->boolVal($request, 'remove_caption');
+
+        $sources = [];
+        foreach (array_values($ids) as $id) {
+            $sources[] = $this->requireMessage((int) $fromChat['id'], (int) $id, 'message to copy not found');
+        }
+
+        $result = [];
+        foreach ($sources as $source) {
+            $row = $this->msg->copyOne($source, (int) $toChat['id'], $botId, $request, $removeCaption);
+            $result[] = $this->ser->messageId($row);
+        }
+        return $this->ok($result);
+    }
+
+    // ==================================================================
+    // Edit messages
+    // ==================================================================
+
+    public function editMessageText(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+        if (!in_array((string) ($target['message']['content_type'] ?? 'text'), ['text', 'rich_message'], true)) {
+            throw TelegramApiException::badRequest('there is no text in the message to edit');
+        }
+
+        $changes = [];
+        $rich = $request->input('rich_message');
+        if (is_array($rich)) {
+            $changes['content_type'] = 'rich_message';
+            $changes['content_data'] = $this->msg->buildRichMessage($rich);
+            $changes['text'] = null;
+            $changes['entities'] = null;
+        } else {
+            $text = $request->input('text');
+            if (!is_string($text) || trim($text) === '') {
+                throw TelegramApiException::badRequest('message text is empty');
+            }
+            [$parsed, $entities] = $this->msg->parseTextEntities(
+                $text,
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'entities')
+            );
+            if (mb_strlen($parsed) > 4096) {
+                throw TelegramApiException::badRequest('message is too long');
+            }
+            $changes['text'] = $parsed;
+            $changes['entities'] = $entities;
+            if (($target['message']['content_type'] ?? 'text') === 'rich_message') {
+                $changes['content_type'] = 'text';
+                $changes['content_data'] = null;
+            }
+        }
+        if ($request->has('link_preview_options')) {
+            $changes['link_preview_options'] = $request->input('link_preview_options');
+        }
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        if ($this->msg->isUnchanged($target['message'], $changes)) {
+            throw TelegramApiException::badRequest('message is not modified: specified new message content and reply markup are exactly the same as a message content and reply markup in the message');
+        }
+
+        $fresh = $this->msg->applyEdit($target['message'], $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function editMessageCaption(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+        if (!in_array((string) ($target['message']['content_type'] ?? 'text'), self::CAPTION_CONTENT_TYPES, true)) {
+            throw TelegramApiException::badRequest('there is no caption in the message to edit');
+        }
+
+        $changes = [];
+        $captionIn = $request->input('caption');
+        if ($captionIn === null || $captionIn === '') {
+            $changes['caption'] = null;
+            $changes['caption_entities'] = null;
+        } else {
+            [$caption, $captionEntities] = $this->msg->parseTextEntities(
+                (string) $captionIn,
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'caption_entities')
+            );
+            if (mb_strlen($caption) > 1024) {
+                throw TelegramApiException::badRequest('message caption is too long');
+            }
+            $changes['caption'] = $caption;
+            $changes['caption_entities'] = $captionEntities;
+        }
+        if ($request->has('show_caption_above_media')) {
+            $changes['show_caption_above_media'] = $this->msg->boolVal($request, 'show_caption_above_media') ? 1 : 0;
+        }
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        if ($this->msg->isUnchanged($target['message'], $changes)) {
+            throw TelegramApiException::badRequest('message is not modified: specified new message content and reply markup are exactly the same as a message content and reply markup in the message');
+        }
+
+        $fresh = $this->msg->applyEdit($target['message'], $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function editMessageMedia(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+
+        $media = $request->input('media');
+        if (!is_array($media)) {
+            throw TelegramApiException::badRequest('media is empty');
+        }
+        $built = $this->msg->buildEditMedia($media, $request, $botId);
+
+        $changes = [
+            'content_type' => $built['content_type'],
+            'content_data' => $built['content_data'],
+            'text' => null,
+            'entities' => null,
+            'caption' => $built['caption'],
+            'caption_entities' => $built['caption_entities'],
+            'show_caption_above_media' => !empty($built['show_caption_above_media']) ? 1 : 0,
+            'has_media_spoiler' => !empty($built['has_media_spoiler']) ? 1 : 0,
+        ];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $fresh = $this->msg->applyEdit($target['message'], $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function editMessageReplyMarkup(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+
+        $rm = $request->input('reply_markup');
+        $changes = ['reply_markup' => is_array($rm) && $rm !== [] ? $rm : null];
+
+        if ($this->msg->isUnchanged($target['message'], $changes)) {
+            throw TelegramApiException::badRequest('message is not modified: specified new message content and reply markup are exactly the same as a message content and reply markup in the message');
+        }
+
+        $fresh = $this->msg->applyEdit($target['message'], $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function editMessageLiveLocation(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+        $message = $target['message'];
+        if (($message['content_type'] ?? '') !== 'location') {
+            throw TelegramApiException::badRequest("message is not a live location");
+        }
+
+        $location = json_decode_array($message['content_data'] ?? null, []);
+        $location['latitude'] = (float) $request->input('latitude');
+        $location['longitude'] = (float) $request->input('longitude');
+        if ($request->has('horizontal_accuracy')) {
+            $location['horizontal_accuracy'] = (float) $request->input('horizontal_accuracy');
+        }
+        if ($request->has('live_period')) {
+            $location['live_period'] = (int) $request->input('live_period');
+        }
+        if ($request->has('heading')) {
+            $location['heading'] = (int) $request->input('heading');
+        }
+        if ($request->has('proximity_alert_radius')) {
+            $location['proximity_alert_radius'] = (int) $request->input('proximity_alert_radius');
+        }
+        $changes = ['content_data' => $location];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $fresh = $this->msg->applyEdit($message, $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function stopMessageLiveLocation(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+        $message = $target['message'];
+        $location = json_decode_array($message['content_data'] ?? null, []);
+        unset($location['live_period'], $location['heading']);
+        $changes = ['content_data' => $location];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $fresh = $this->msg->applyEdit($message, $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function editMessageChecklist(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $chat = $this->requireBotChat($request);
+        $message = $this->requireMessage((int) $chat['id'], $this->intParam($request, 'message_id') ?? 0, 'message to edit not found');
+
+        $changes = [
+            'content_type' => 'checklist',
+            'content_data' => $this->msg->buildChecklist($request->input('checklist')),
+            'text' => null,
+            'entities' => null,
+            'caption' => null,
+            'caption_entities' => null,
+        ];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $fresh = $this->msg->applyEdit($message, $changes);
+        return $this->ok($this->ser->message($fresh));
+    }
+
+    public function stopPoll(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
+
+        $chat = $this->requireBotChat($request);
+        $message = $this->requireMessage((int) $chat['id'], $this->intParam($request, 'message_id') ?? 0, 'message to edit not found');
+        if (($message['content_type'] ?? '') !== 'poll') {
+            throw TelegramApiException::badRequest('message is not a poll');
+        }
+
+        $poll = $this->db->table('polls')->where('message_id', $message['id'])->first();
+        if (!$poll) {
+            throw TelegramApiException::badRequest('poll not found');
+        }
+
+        $this->db->table('polls')->where('id', $poll['id'])->update(['is_closed' => 1]);
+        $pollFresh = $this->db->table('polls')->where('id', $poll['id'])->first();
+        $pollObject = $this->ser->poll($pollFresh);
+
+        $changes = ['content_data' => $pollObject];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+        $this->msg->applyEdit($message, $changes);
+
+        return $this->ok($pollObject);
+    }
+
+    // ==================================================================
+    // Delete messages
+    // ==================================================================
+
+    public function deleteMessage(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+        $message = $this->access->messageByApiId($chatId, $this->intParam($request, 'message_id') ?? 0);
+        if (!$message) {
+            throw TelegramApiException::badRequest('message to delete not found');
+        }
+        $member = $this->access->getMember($chatId, $botId);
+        if (!$this->access->canManageMessage($message, $botId, $member, 'can_delete_messages')) {
+            throw TelegramApiException::badRequest("message can't be deleted");
+        }
+
+        $this->db->table('messages')->where('id', $message['id'])->update(['deleted_at' => now()]);
+        return $this->ok(true);
+    }
+
+    public function deleteMessages(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $ids = $request->input('message_ids');
+        if (!is_array($ids) || $ids === [] || count($ids) > 100) {
+            throw TelegramApiException::badRequest('message_ids must contain 1-100 ids');
+        }
+        $member = $this->access->getMember($chatId, $botId);
+
+        $toDelete = [];
+        foreach (array_values($ids) as $id) {
+            $message = $this->access->messageByApiId($chatId, (int) $id);
+            if (!$message) {
+                continue; // bulk delete ignores ids that don't exist (or were already deleted)
+            }
+            if (!$this->access->canManageMessage($message, $botId, $member, 'can_delete_messages')) {
+                throw TelegramApiException::badRequest("message can't be deleted");
+            }
+            $toDelete[] = $message['id'];
+        }
+
+        if ($toDelete !== []) {
+            $this->db->table('messages')->whereIn('id', $toDelete)->update(['deleted_at' => now()]);
+        }
+        return $this->ok(true);
+    }
+
+    // ==================================================================
+    // Reactions
+    // ==================================================================
+
+    public function setMessageReaction(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+        $message = $this->requireMessage($chatId, $this->intParam($request, 'message_id') ?? 0, 'message not found');
+
+        $reactionIn = $request->input('reaction');
+        $reactions = [];
+        if (is_array($reactionIn)) {
+            foreach ($reactionIn as $rx) {
+                if (!is_array($rx) || empty($rx['type']) || !is_string($rx['type'])) {
+                    throw TelegramApiException::badRequest('invalid reaction');
+                }
+                switch ($rx['type']) {
+                    case 'emoji':
+                        if (empty($rx['emoji']) || !is_string($rx['emoji'])) {
+                            throw TelegramApiException::badRequest('invalid reaction emoji');
+                        }
+                        $reactions[] = ['type' => 'emoji', 'emoji' => $rx['emoji']];
+                        break;
+                    case 'custom_emoji':
+                        if (empty($rx['custom_emoji_id'])) {
+                            throw TelegramApiException::badRequest('invalid custom emoji reaction');
+                        }
+                        $reactions[] = ['type' => 'custom_emoji', 'custom_emoji_id' => (string) $rx['custom_emoji_id']];
+                        break;
+                    case 'paid':
+                        $reactions[] = ['type' => 'paid'];
+                        break;
+                    default:
+                        throw TelegramApiException::badRequest('invalid reaction type');
+                }
+            }
+        }
+        if (count($reactions) > 100) {
+            throw TelegramApiException::badRequest('too many reactions');
+        }
+
+        $isBig = $this->msg->boolVal($request, 'is_big');
+        $existing = $this->db->table('message_reactions')
+            ->where('message_id', $message['id'])
+            ->where('user_id', $botId)
+            ->whereNull('actor_chat_id')
+            ->first();
+        $old = $existing ? json_decode_array($existing['reactions'] ?? null, []) : [];
+
+        if ($reactions === []) {
+            if ($existing) {
+                $this->db->table('message_reactions')->where('id', $existing['id'])->delete();
+            }
+        } elseif ($existing) {
+            $this->db->table('message_reactions')->where('id', $existing['id'])->update([
+                'reactions' => $this->msg->json($reactions),
+                'is_big' => $isBig ? 1 : 0,
+                'date' => time(),
+            ]);
+        } else {
+            $this->db->table('message_reactions')->insert([
+                'message_id' => $message['id'],
+                'chat_id' => $chatId,
+                'user_id' => $botId,
+                'actor_chat_id' => null,
+                'reactions' => $this->msg->json($reactions),
+                'is_big' => $isBig ? 1 : 0,
+                'date' => time(),
+            ]);
+        }
+
+        if ($old != $reactions) {
+            (new UpdateQueue($this->db, $this->ser))->pushToChatAdmins($chatId, 'message_reaction', [
+                'chat' => $this->ser->chat($chat),
+                'message_id' => (int) $message['message_id'],
+                'user' => $this->ser->user($botId),
+                'date' => time(),
+                'old_reaction' => $old,
+                'new_reaction' => $reactions,
+            ], $botId);
+        }
+
+        return $this->ok(true);
+    }
+
+    public function deleteMessageReaction(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $message = $this->requireMessage((int) $chat['id'], $this->intParam($request, 'message_id') ?? 0, 'message not found');
+
+        $userId = $this->intParam($request, 'user_id') ?? $botId;
+        $actorChatId = $this->intParam($request, 'actor_chat_id');
+
+        $query = $this->db->table('message_reactions')
+            ->where('message_id', $message['id'])
+            ->where('user_id', $userId);
+        if ($actorChatId !== null) {
+            $query = $query->where('actor_chat_id', $actorChatId);
+        } else {
+            $query = $query->whereNull('actor_chat_id');
+        }
+        $query->delete();
+        return $this->ok(true);
+    }
+
+    public function deleteAllMessageReactions(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireChat($this->chatId($request));
+        $member = $this->access->requireBotMember($chat, $botId);
+        if ($chat['type'] !== 'private' && !$this->access->isAdmin($member)) {
+            throw TelegramApiException::forbidden('not enough rights to delete reactions');
+        }
+        $chatId = (int) $chat['id'];
+
+        $userId = $this->intParam($request, 'user_id');
+        $actorChatId = $this->intParam($request, 'actor_chat_id');
+
+        if ($userId !== null || $actorChatId !== null) {
+            $rows = $this->db->rawFetchAll('SELECT id FROM messages WHERE chat_id = ?', [$chatId]);
+            $ids = array_map(static fn (array $r): int => (int) $r['id'], $rows);
+            if ($ids !== []) {
+                $query = $this->db->table('message_reactions')->whereIn('message_id', $ids);
+                if ($userId !== null) {
+                    $query = $query->where('user_id', $userId);
+                }
+                if ($actorChatId !== null) {
+                    $query = $query->where('actor_chat_id', $actorChatId);
+                }
+                $query->delete();
+            }
+        } else {
+            $this->db->raw(
+                'DELETE mr FROM message_reactions mr JOIN messages m ON m.id = mr.message_id WHERE m.chat_id = ?',
+                [$chatId]
+            );
+        }
+
+        return $this->ok(true);
+    }
+
+    // ==================================================================
+    // Widgets
+    // ==================================================================
+
+    public function sendWidget(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $html = (string) $request->input('html');
+        if ($html === '' || strlen($html) > 32768) {
+            throw TelegramApiException::badRequest('widget html must be 1-32768 bytes');
+        }
+        $publicData = $this->msg->str($request, 'public_data');
+        $chatData = $this->msg->str($request, 'chat_data');
+        if ($publicData !== null && strlen($publicData) > 1024) {
+            throw TelegramApiException::badRequest('public_data is too long');
+        }
+        if ($chatData !== null && strlen($chatData) > 1024) {
+            throw TelegramApiException::badRequest('chat_data is too long');
+        }
+
+        $width = $this->intParam($request, 'width');
+        $height = $this->intParam($request, 'height');
+        $isShared = $this->msg->boolVal($request, 'is_shared');
+        $allowQueries = $this->msg->boolVal($request, 'allow_queries');
+        $widgetId = 'w_' . bin2hex(random_bytes(12));
+
+        $widget = ['id' => $widgetId, 'html' => $html];
+        if ($width !== null) {
+            $widget['width'] = $width;
+        }
+        if ($height !== null) {
+            $widget['height'] = $height;
+        }
+        if ($publicData !== null) {
+            $widget['public_data'] = $publicData;
+        }
+        if ($chatData !== null) {
+            $widget['chat_data'] = $chatData;
+        }
+
+        $payload['content_data'] = $widget;
+        $caption = null;
+        $captionEntities = null;
+        if ($request->has('caption') && $request->input('caption') !== null) {
+            [$caption, $captionEntities] = $this->msg->parseTextEntities(
+                (string) $request->input('caption'),
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'caption_entities')
+            );
+            if (mb_strlen($caption) > 1024) {
+                throw TelegramApiException::badRequest('message caption is too long');
+            }
+            $payload['caption'] = $caption;
+            if ($captionEntities) {
+                $payload['caption_entities'] = $captionEntities;
+            }
+        }
+        if ($this->msg->boolVal($request, 'show_caption_above_media')) {
+            $payload['show_caption_above_media'] = true;
+        }
+
+        $row = $this->msg->createMessage($chatId, $botId, 'widget', $payload, $options);
+
+        $this->db->table('widgets')->insert([
+            'widget_id' => $widgetId,
+            'bot_id' => $botId,
+            'chat_id' => $chatId,
+            'message_id' => $row['id'],
+            'is_shared' => $isShared ? 1 : 0,
+            'html' => $html,
+            'width' => $width,
+            'height' => $height,
+            'public_data' => $publicData,
+            'chat_data' => $chatData,
+            'caption' => $caption,
+            'caption_entities' => $captionEntities ? $this->msg->json($captionEntities) : null,
+            'show_caption_above_media' => $this->msg->boolVal($request, 'show_caption_above_media') ? 1 : 0,
+            'allow_queries' => $allowQueries ? 1 : 0,
+            'created_at' => now(),
+        ]);
+
+        if ($isShared) {
+            $this->db->table('shared_widgets')->upsert([
+                'widget_id' => $widgetId,
+                'bot_id' => $botId,
+                'html' => $html,
+                'width' => $width,
+                'height' => $height,
+                'public_data' => $publicData,
+                'allow_queries' => $allowQueries ? 1 : 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        }
+
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function sendSharedWidget(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $chat = $this->requireBotChat($request);
+        $chatId = (int) $chat['id'];
+
+        $options = [];
+        $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+
+        $widgetId = (string) $request->input('widget_id');
+        $shared = $this->db->table('shared_widgets')
+            ->where('widget_id', $widgetId)
+            ->where('bot_id', $botId)
+            ->first();
+        if (!$shared) {
+            throw TelegramApiException::badRequest('widget not found');
+        }
+
+        $chatData = $this->msg->str($request, 'chat_data');
+        if ($chatData !== null && strlen($chatData) > 1024) {
+            throw TelegramApiException::badRequest('chat_data is too long');
+        }
+
+        $widget = ['id' => $widgetId, 'html' => $shared['html']];
+        if ($shared['width'] !== null) {
+            $widget['width'] = (int) $shared['width'];
+        }
+        if ($shared['height'] !== null) {
+            $widget['height'] = (int) $shared['height'];
+        }
+        if (!empty($shared['public_data'])) {
+            $widget['public_data'] = (string) $shared['public_data'];
+        }
+        if ($chatData !== null) {
+            $widget['chat_data'] = $chatData;
+        }
+
+        $payload['content_data'] = $widget;
+        $caption = null;
+        $captionEntities = null;
+        if ($request->has('caption') && $request->input('caption') !== null) {
+            [$caption, $captionEntities] = $this->msg->parseTextEntities(
+                (string) $request->input('caption'),
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'caption_entities')
+            );
+            if (mb_strlen($caption) > 1024) {
+                throw TelegramApiException::badRequest('message caption is too long');
+            }
+            $payload['caption'] = $caption;
+            if ($captionEntities) {
+                $payload['caption_entities'] = $captionEntities;
+            }
+        }
+        if ($this->msg->boolVal($request, 'show_caption_above_media')) {
+            $payload['show_caption_above_media'] = true;
+        }
+
+        $row = $this->msg->createMessage($chatId, $botId, 'widget', $payload, $options);
+
+        $this->db->table('widgets')->insert([
+            'widget_id' => $widgetId,
+            'bot_id' => $botId,
+            'chat_id' => $chatId,
+            'message_id' => $row['id'],
+            'is_shared' => 1,
+            'html' => $shared['html'],
+            'width' => $shared['width'],
+            'height' => $shared['height'],
+            'public_data' => $shared['public_data'],
+            'chat_data' => $chatData,
+            'caption' => $caption,
+            'caption_entities' => $captionEntities ? $this->msg->json($captionEntities) : null,
+            'show_caption_above_media' => $this->msg->boolVal($request, 'show_caption_above_media') ? 1 : 0,
+            'allow_queries' => (int) $shared['allow_queries'],
+            'created_at' => now(),
+        ]);
+
+        return $this->ok($this->ser->message($row));
+    }
+
+    public function editMessageWidgetData(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $inline = $this->msg->str($request, 'inline_message_id');
+        if ($inline !== null) {
+            return $this->ok(true);
+        }
+
+        $chat = $this->requireBotChat($request);
+        $message = $this->requireMessage((int) $chat['id'], $this->intParam($request, 'message_id') ?? 0, 'message to edit not found');
+        if (($message['content_type'] ?? '') !== 'widget') {
+            throw TelegramApiException::badRequest('message is not a widget');
+        }
+
+        $widget = json_decode_array($message['content_data'] ?? null, []);
+        if ($request->has('public_data')) {
+            $publicData = (string) $request->input('public_data');
+            if (strlen($publicData) > 1024) {
+                throw TelegramApiException::badRequest('public_data is too long');
+            }
+            $widget['public_data'] = $publicData;
+        }
+        if ($request->has('chat_data')) {
+            $chatData = (string) $request->input('chat_data');
+            if (strlen($chatData) > 1024) {
+                throw TelegramApiException::badRequest('chat_data is too long');
+            }
+            $widget['chat_data'] = $chatData;
+        }
+
+        $this->msg->applyEdit($message, ['content_data' => $widget]);
+
+        if (!empty($widget['id'])) {
+            $this->db->table('widgets')->where('widget_id', $widget['id'])->where('bot_id', $botId)->update([
+                'public_data' => $widget['public_data'] ?? null,
+                'chat_data' => $widget['chat_data'] ?? null,
+            ]);
+        }
+
+        return $this->ok(true);
+    }
+
+    public function editSharedWidgetData(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $widgetId = (string) $request->input('widget_id');
+        $shared = $this->db->table('shared_widgets')
+            ->where('widget_id', $widgetId)
+            ->where('bot_id', $botId)
+            ->first();
+        if (!$shared) {
+            throw TelegramApiException::badRequest('widget not found');
+        }
+        $publicData = (string) $request->input('public_data');
+        if (strlen($publicData) > 1024) {
+            throw TelegramApiException::badRequest('public_data is too long');
+        }
+        $this->db->table('shared_widgets')->where('id', $shared['id'])->update([
+            'public_data' => $publicData,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    // ==================================================================
+    // Ephemeral message edits / delete
+    // ==================================================================
+
+    public function editEphemeralMessageText(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $found = $this->msg->findEphemeral($request, $botId);
+
+        $changes = [];
+        $rich = $request->input('rich_message');
+        if (is_array($rich)) {
+            $changes['content_type'] = 'rich_message';
+            $changes['content_data'] = $this->msg->buildRichMessage($rich);
+            $changes['text'] = null;
+            $changes['entities'] = null;
+        } else {
+            $text = $request->input('text');
+            if (!is_string($text) || trim($text) === '') {
+                throw TelegramApiException::badRequest('message text is empty');
+            }
+            [$parsed, $entities] = $this->msg->parseTextEntities(
+                $text,
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'entities')
+            );
+            if (mb_strlen($parsed) > 4096) {
+                throw TelegramApiException::badRequest('message is too long');
+            }
+            $changes['text'] = $parsed;
+            $changes['entities'] = $entities;
+            if (($found['message']['content_type'] ?? 'text') === 'rich_message') {
+                $changes['content_type'] = 'text';
+                $changes['content_data'] = null;
+            }
+        }
+        if ($request->has('link_preview_options')) {
+            $changes['link_preview_options'] = $request->input('link_preview_options');
+        }
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $this->msg->updateEphemeral($found, $changes);
+        return $this->ok(true);
+    }
+
+    public function editEphemeralMessageCaption(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $found = $this->msg->findEphemeral($request, $botId);
+
+        $changes = [];
+        $captionIn = $request->input('caption');
+        if ($captionIn === null || $captionIn === '') {
+            $changes['caption'] = null;
+            $changes['caption_entities'] = null;
+        } else {
+            [$caption, $captionEntities] = $this->msg->parseTextEntities(
+                (string) $captionIn,
+                $this->msg->str($request, 'parse_mode'),
+                $this->msg->arrayOrNull($request, 'caption_entities')
+            );
+            if (mb_strlen($caption) > 1024) {
+                throw TelegramApiException::badRequest('message caption is too long');
+            }
+            $changes['caption'] = $caption;
+            $changes['caption_entities'] = $captionEntities;
+        }
+        if ($request->has('show_caption_above_media')) {
+            $changes['show_caption_above_media'] = $this->msg->boolVal($request, 'show_caption_above_media') ? 1 : 0;
+        }
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $this->msg->updateEphemeral($found, $changes);
+        return $this->ok(true);
+    }
+
+    public function editEphemeralMessageMedia(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $found = $this->msg->findEphemeral($request, $botId);
+
+        $media = $request->input('media');
+        if (!is_array($media)) {
+            throw TelegramApiException::badRequest('media is empty');
+        }
+        $built = $this->msg->buildEditMedia($media, $request, $botId);
+
+        $changes = [
+            'content_type' => $built['content_type'],
+            'content_data' => $built['content_data'],
+            'text' => null,
+            'entities' => null,
+            'caption' => $built['caption'],
+            'caption_entities' => $built['caption_entities'],
+            'show_caption_above_media' => !empty($built['show_caption_above_media']) ? 1 : 0,
+            'has_media_spoiler' => !empty($built['has_media_spoiler']) ? 1 : 0,
+        ];
+        if ($request->has('reply_markup')) {
+            $rm = $request->input('reply_markup');
+            $changes['reply_markup'] = is_array($rm) && $rm !== [] ? $rm : null;
+        }
+
+        $this->msg->updateEphemeral($found, $changes);
+        return $this->ok(true);
+    }
+
+    public function editEphemeralMessageReplyMarkup(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $found = $this->msg->findEphemeral($request, $botId);
+
+        $rm = $request->input('reply_markup');
+        $this->msg->updateEphemeral($found, ['reply_markup' => is_array($rm) && $rm !== [] ? $rm : null]);
+        return $this->ok(true);
+    }
+
+    public function deleteEphemeralMessage(Request $request, string $token): Response
+    {
+        $botId = $this->botUserId($request);
+        $found = $this->msg->findEphemeral($request, $botId);
+
+        $this->db->table('ephemeral_messages')->where('id', $found['meta']['id'])->update(['deleted_at' => now()]);
+        if ($found['message']) {
+            $this->db->table('messages')->where('id', $found['message']['id'])->update(['deleted_at' => now()]);
+        }
+        return $this->ok(true);
+    }
+}

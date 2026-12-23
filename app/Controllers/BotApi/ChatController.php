@@ -3,687 +3,951 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
-use App\Models\ChatModel;
-use App\Models\ChatMemberModel;
-use App\Services\MessageService;
+use App\Core\TelegramApiException;
+use App\Services\BotApi\ChatAccessService;
 
 /**
- * Chat controller — handles all chat management methods
- * Mirrors Telegram Bot API chat methods exactly
+ * Chat management methods (Bot API 10.5).
+ * All state-changing methods enforce bot membership and the matching administrator rights.
  */
-class ChatController extends BaseController
+class ChatController extends BotApiController
 {
-    private ChatModel $chatModel;
+    private const ADMIN_PERMISSION_FLAGS = [
+        'can_manage_chat', 'can_delete_messages', 'can_manage_video_chats', 'can_restrict_members',
+        'can_promote_members', 'can_change_info', 'can_invite_users', 'can_post_stories',
+        'can_edit_stories', 'can_delete_stories', 'can_post_messages', 'can_edit_messages',
+        'can_pin_messages', 'can_manage_topics', 'can_manage_direct_messages', 'can_manage_tags',
+        'can_send_welcome_messages',
+    ];
 
-    public function __construct()
+    // ==================== GETTERS ====================
+
+    /** getChat — returns ChatFullInfo. */
+    public function getChat(Request $request, string $token = ''): Response
     {
-        parent::__construct();
-        $this->chatModel = new ChatModel();
+        $chat = $this->requireBotChat($request);
+        return $this->ok($this->ser->chatFullInfo($chat));
     }
 
-    /**
-     * getChat — Get chat info
-     */
-    public function getChat(Request $request, string $token): Response
+    /** getChatAdministrators — returns Array of ChatMember. */
+    public function getChatAdministrators(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
-        $chat = $this->chatModel->find($chatId);
+        $chat = $this->requireBotChat($request);
+        $returnBots = $this->boolParam($request, 'return_bots', false);
+        $botId = $this->botUserId($request);
 
-        if (!$chat) {
-            return $this->error('Chat not found', 404);
+        $members = $this->db->table('chat_members')
+            ->where('chat_id', $chat['id'])
+            ->whereIn('status', ['creator', 'administrator'])
+            ->orderBy('id', 'ASC')
+            ->get();
+
+        $result = [];
+        foreach ($members as $member) {
+            $userId = (int) $member['user_id'];
+            if (!$returnBots && $userId !== $botId) {
+                $user = $this->ser->findUser($userId);
+                if ($user && (int) $user['is_bot'] === 1) {
+                    continue;
+                }
+            }
+            $result[] = $this->ser->chatMember($member);
         }
 
-        return $this->ok($this->chatModel->toTelegram($chat));
+        return $this->ok($result);
     }
 
-    /**
-     * getChatAdministrators — Get all admins
-     */
-    public function getChatAdministrators(Request $request, string $token): Response
+    /** getChatMember — returns ChatMember for one user. */
+    public function getChatMember(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
-        $admins = (new ChatMemberModel())->getChatAdmins($chatId);
-        return $this->ok($admins);
+        $chat = $this->requireBotChat($request);
+        $userId = (int) $this->intParam($request, 'user_id');
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+
+        if (!$member) {
+            $user = $this->ser->findUser($userId);
+            if (!$user) {
+                throw TelegramApiException::badRequest('user not found');
+            }
+            return $this->ok(['status' => 'left', 'user' => $this->ser->user($user)]);
+        }
+
+        return $this->ok($this->ser->chatMember($member));
     }
 
-    /**
-     * getChatMemberCount — Get member count
-     */
-    public function getChatMemberCount(Request $request, string $token): Response
+    /** getChatMemberCount — returns Integer. */
+    public function getChatMemberCount(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
+        $chat = $this->requireBotChat($request);
         $count = $this->db->table('chat_members')
-            ->where('chat_id', $chatId)
-            ->where('status', 'active')
+            ->where('chat_id', $chat['id'])
+            ->whereIn('status', ['creator', 'administrator', 'member', 'restricted'])
             ->count();
         return $this->ok((int) $count);
     }
 
-    /**
-     * getChatMember — Get specific member info
-     */
-    public function getChatMember(Request $request, string $token): Response
+    // ==================== TITLE / DESCRIPTION / PHOTO ====================
+
+    public function setChatTitle(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
-        $userId = $this->required($request, 'user_id');
-
-        $member = (new ChatMemberModel())->getMember($chatId, $userId);
-        if (!$member) {
-            return $this->error('USER_NOT_PARTICIPANT', 400);
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'change chat title');
+        if ($chat['type'] === 'private') {
+            throw TelegramApiException::badRequest("chat title can't be changed for private chats");
         }
-
-        return $this->ok($this->chatModel->toTelegramMember($member));
+        $title = trim((string) $this->strParam($request, 'title', ''));
+        $length = mb_strlen($title);
+        if ($length < 1 || $length > 128) {
+            throw TelegramApiException::badRequest('chat title must be 1-128 characters long');
+        }
+        $this->db->table('chats')->where('id', $chat['id'])->update(['title' => $title]);
+        return $this->ok(true);
     }
 
-    /**
-     * setChatTitle — Set chat title
-     */
-    public function setChatTitle(Request $request, string $token): Response
+    public function setChatDescription(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $title = $this->required($request, 'title');
-            $this->chatModel->update($chatId, ['title' => $title]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'change chat description');
+        $description = $this->strParam($request, 'description', '');
+        $description = $description === null ? '' : trim($description);
+        if (mb_strlen($description) > 255) {
+            throw TelegramApiException::badRequest('chat description is too long');
         }
+        $this->db->table('chats')->where('id', $chat['id'])->update([
+            'description' => $description === '' ? null : $description,
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * setChatDescription — Set chat description
-     */
-    public function setChatDescription(Request $request, string $token): Response
+    public function setChatPhoto(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $description = $this->input($request, 'description', '');
-            $this->chatModel->update($chatId, ['description' => $description]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'change chat photo');
+        if ($chat['type'] === 'private') {
+            throw TelegramApiException::badRequest("chat photo can't be changed for private chats");
         }
+        $fileId = $this->resolveFileUpload($request, 'photo', $this->botUserId($request), 'photo');
+        if ($fileId === null || $fileId === '') {
+            throw TelegramApiException::badRequest('photo is empty');
+        }
+        $media = $this->db->table('media')->where('file_id', $fileId)->first();
+        if (!$media) {
+            throw TelegramApiException::badRequest('photo not found');
+        }
+        $photo = [
+            'small_file_id' => $media['file_id'],
+            'small_file_unique_id' => $media['file_unique_id'],
+            'big_file_id' => $media['file_id'],
+            'big_file_unique_id' => $media['file_unique_id'],
+        ];
+        $this->db->table('chats')->where('id', $chat['id'])->update([
+            'photo_file_id' => $media['file_id'],
+            'photo' => json_encode($photo, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * setChatPhoto — Set chat photo
-     */
-    public function setChatPhoto(Request $request, string $token): Response
+    public function deleteChatPhoto(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $botId = $this->getBotId($token);
-            $photo = $this->resolveFileUpload($request, 'photo', $botId) ?? $this->required($request, 'photo');
-            $this->chatModel->update($chatId, ['photo_file_id' => $photo]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'delete chat photo');
+        $this->db->table('chats')->where('id', $chat['id'])->update([
+            'photo_file_id' => null,
+            'photo' => null,
+        ]);
+        return $this->ok(true);
     }
 
-    /**
-     * deleteChatPhoto — Delete chat photo
-     */
-    public function deleteChatPhoto(Request $request, string $token): Response
+    // ==================== PERMISSIONS / ADMINS ====================
+
+    public function setChatPermissions(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $this->chatModel->update($chatId, ['photo_file_id' => null]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'change chat permissions');
+        $permissions = $this->normalizePermissions(
+            $request->input('permissions'),
+            $this->boolParam($request, 'use_independent_chat_permissions', false)
+        );
+
+        $this->db->table('chats')->where('id', $chat['id'])->update([
+            'permissions' => json_encode($permissions, JSON_UNESCAPED_UNICODE),
+        ]);
+
+        $row = ['chat_id' => $chat['id']];
+        foreach ($permissions as $flag => $value) {
+            $row[$flag] = $value ? 1 : 0;
         }
+        $row['can_send_media'] = ($permissions['can_send_audios'] || $permissions['can_send_documents'] || $permissions['can_send_photos'] || $permissions['can_send_videos']) ? 1 : 0;
+        $row['can_send_other'] = ($permissions['can_send_other_messages'] || $permissions['can_add_web_page_previews']) ? 1 : 0;
+        $row['can_add_members'] = $permissions['can_invite_users'] ? 1 : 0;
+        $this->db->table('chat_permissions')->upsert($row);
+
+        return $this->ok(true);
     }
 
-    /**
-     * setChatPermissions — Set default chat permissions
-     */
-    public function setChatPermissions(Request $request, string $token): Response
+    public function setChatAdministratorCustomTitle(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $permissionsRaw = $this->required($request, 'permissions');
-            $permissions = is_string($permissionsRaw) ? json_decode($permissionsRaw, true) : $permissionsRaw;
+        $chat = $this->requireBotAdminChat($request, 'can_promote_members', 'change administrator custom titles');
+        $userId = (int) $this->intParam($request, 'user_id');
+        $customTitle = (string) $this->strParam($request, 'custom_title', '');
 
-            $existing = $this->db->table('chat_permissions')
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+        if (!$member || !in_array($member['status'], ['administrator', 'creator'], true)) {
+            throw TelegramApiException::badRequest('user is not an administrator of the chat');
+        }
+        if (mb_strlen($customTitle) > 16) {
+            throw TelegramApiException::badRequest('custom title is too long');
+        }
+        if (preg_match('/[\x{1F000}-\x{1FAFF}]/u', $customTitle) === 1) {
+            throw TelegramApiException::badRequest('custom title must not contain emoji');
+        }
+
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'custom_title' => $customTitle === '' ? null : $customTitle,
+        ]);
+        return $this->ok(true);
+    }
+
+    // ==================== MENU BUTTON ====================
+
+    public function setChatMenuButton(Request $request, string $token = ''): Response
+    {
+        $bot = $this->bot($request);
+        $botId = (int) $bot['user_id'];
+        $button = $this->normalizeMenuButton($request->has('menu_button') ? $request->input('menu_button') : null);
+
+        $chatId = $this->intParam($request, 'chat_id');
+        if ($chatId !== null) {
+            $chat = $this->requireChat($chatId);
+            $this->access->requireBotMember($chat, $botId);
+        } else {
+            $chatId = 0;
+        }
+
+        $json = json_encode($button, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $this->db->table('bot_menu_buttons')->upsert([
+            'bot_id' => $botId,
+            'chat_id' => $chatId,
+            'menu_button' => $json,
+            'updated_at' => now(),
+        ]);
+        if ($chatId === 0) {
+            $this->db->table('bot_accounts')->where('id', $bot['id'])->update(['menu_button' => $json]);
+        }
+
+        return $this->ok(true);
+    }
+
+    public function getChatMenuButton(Request $request, string $token = ''): Response
+    {
+        $bot = $this->bot($request);
+        $botId = (int) $bot['user_id'];
+        $chatId = $this->intParam($request, 'chat_id');
+
+        if ($chatId !== null) {
+            $chat = $this->requireChat($chatId);
+            $this->access->requireBotMember($chat, $botId);
+            $row = $this->db->table('bot_menu_buttons')
+                ->where('bot_id', $botId)
                 ->where('chat_id', $chatId)
                 ->first();
-
-            $data = [
-                'chat_id' => $chatId,
-                'can_send_messages' => $permissions['can_send_messages'] ?? 1,
-                'can_send_media' => $permissions['can_send_media'] ?? 1,
-                'can_send_polls' => $permissions['can_send_polls'] ?? 1,
-                'can_send_other' => $permissions['can_send_other'] ?? 1,
-                'can_add_members' => $permissions['can_add_members'] ?? 0,
-                'can_pin_messages' => $permissions['can_pin_messages'] ?? 0,
-                'can_change_info' => $permissions['can_change_info'] ?? 0,
-            ];
-
-            if ($existing) {
-                $this->db->table('chat_permissions')
-                    ->where('chat_id', $chatId)
-                    ->update($data);
-            } else {
-                $this->db->table('chat_permissions')->insert($data);
+            if ($row) {
+                $decoded = json_decode_array($row['menu_button'], []);
+                if ($decoded) {
+                    return $this->ok($decoded);
+                }
             }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+            // Fall through to the bot-wide default button.
         }
-    }
 
-    /**
-     * setChatAdministratorCustomTitle — Set admin custom title
-     */
-    public function setChatAdministratorCustomTitle(Request $request, string $token): Response
-    {
-        $chatId = $this->required($request, 'chat_id');
-        $userId = $this->required($request, 'user_id');
-        $customTitle = $this->required($request, 'custom_title');
-
-        (new ChatMemberModel())->updateMember($chatId, $userId, ['custom_title' => $customTitle]);
-        return $this->ok(true);
-    }
-
-    /**
-     * setChatMenuButton — Set menu button
-     */
-    public function setChatMenuButton(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->input($request, 'chat_id');
-            $menuButtonRaw = $this->required($request, 'menu_button');
-            $menuButton = is_string($menuButtonRaw) ? json_decode($menuButtonRaw, true) : $menuButtonRaw;
-
-            $botId = $this->getBotId($token);
-
-            // Store menu button preference in bot_accounts as JSON
-            $existing = $this->db->table('bot_accounts')
-                ->where('token', $token)
-                ->first();
-
-            $menuData = json_encode([
-                'chat_id' => $chatId,
-                'menu_button' => $menuButton,
-            ]);
-
-            if ($existing) {
-                $this->db->table('bot_accounts')
-                    ->where('token', $token)
-                    ->update(['menu_button' => $menuData]);
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * getChatMenuButton — Get menu button
-     */
-    public function getChatMenuButton(Request $request, string $token): Response
-    {
-        $chatId = $this->input($request, 'chat_id');
-
-        $bot = $this->db->table('bot_accounts')
-            ->where('token', $token)
+        $global = $this->db->table('bot_menu_buttons')
+            ->where('bot_id', $botId)
+            ->where('chat_id', 0)
             ->first();
-
-        if ($bot && ($bot['menu_button'] ?? null)) {
-            $menuData = json_decode($bot['menu_button'], true);
-            if (isset($menuData['menu_button'])) {
-                return $this->ok($menuData['menu_button']);
+        if ($global) {
+            $decoded = json_decode_array($global['menu_button'], []);
+            if ($decoded) {
+                return $this->ok($decoded);
+            }
+        }
+        if (!empty($bot['menu_button'])) {
+            $decoded = json_decode_array($bot['menu_button'], []);
+            if ($decoded && isset($decoded['type'])) {
+                return $this->ok($decoded);
             }
         }
 
-        return $this->ok(['type' => 'default', 'text' => '']);
+        return $this->ok(['type' => 'default']);
     }
 
-    /**
-     * exportChatInviteLink — Export invite link
-     */
-    public function exportChatInviteLink(Request $request, string $token): Response
+    // ==================== INVITE LINKS ====================
+
+    public function exportChatInviteLink(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage invite links');
+        $botId = $this->botUserId($request);
 
-        // Check if there's an existing primary link
-        $existing = $this->db->table('invite_links')
-            ->where('chat_id', $chatId)
-            ->where('is_primary', true)
-            ->where('is_revoked', false)
-            ->first();
+        // Revoke previous primary links and issue a fresh one.
+        $this->db->table('invite_links')
+            ->where('chat_id', $chat['id'])
+            ->where('is_primary', 1)
+            ->where('is_revoked', 0)
+            ->update(['is_revoked' => 1]);
 
-        if ($existing) {
-            return $this->ok($existing['invite_link']);
-        }
-
-        // Generate a new primary link
-        $hash = substr(hash('sha256', $chatId . $token . time()), 0, 16);
-        $inviteLink = "https://t.me/+{$hash}";
-
+        $link = $this->generateInviteLink();
         $this->db->table('invite_links')->insert([
-            'chat_id' => $chatId,
-            'creator_id' => $this->getBotId($token),
-            'invite_link' => $inviteLink,
-            'is_primary' => true,
-            'is_revoked' => false,
-            'creates_join_request' => false,
+            'chat_id' => $chat['id'],
+            'creator_id' => $botId,
+            'invite_link' => $link,
+            'name' => null,
+            'is_primary' => 1,
+            'is_revoked' => 0,
+            'creates_join_request' => 0,
+            'created_at' => now(),
         ]);
+        $this->db->table('chats')->where('id', $chat['id'])->update(['invite_link' => $link]);
 
-        return $this->ok($inviteLink);
+        return $this->ok($link);
     }
 
-    /**
-     * createChatInviteLink — Create invite link
-     */
-    public function createChatInviteLink(Request $request, string $token): Response
+    public function createChatInviteLink(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $hash = substr(hash('sha256', $chatId . $token . random_int(0, PHP_INT_MAX)), 0, 16);
-            $inviteLink = "https://t.me/+{$hash}";
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage invite links');
+        $botId = $this->botUserId($request);
 
-            $linkId = $this->db->table('invite_links')->insert([
-                'chat_id' => $chatId,
-                'creator_id' => $this->getBotId($token),
-                'invite_link' => $inviteLink,
-                'name' => $this->input($request, 'name', ''),
-                'expire_date' => $this->intInput($request, 'expire_date') ? date('Y-m-d H:i:s', $this->intInput($request, 'expire_date')) : null,
-                'member_limit' => $this->intInput($request, 'member_limit'),
-                'creates_join_request' => $this->boolInput($request, 'creates_join_request') ? 1 : 0,
-                'is_primary' => false,
-                'is_revoked' => false,
-            ]);
-
-            $invite = $this->db->table('invite_links')
-                ->where('id', $linkId)
-                ->first();
-
-            return $this->ok([
-                'invite_link' => $inviteLink,
-                'creator' => $this->getBotId($token),
-                'creates_join_request' => (bool) $invite['creates_join_request'],
-                'is_primary' => false,
-                'is_revoked' => false,
-                'name' => $invite['name'] ?: null,
-                'expire_date' => $invite['expire_date'] ? strtotime($invite['expire_date']) : null,
-                'member_limit' => $invite['member_limit'] ? (int) $invite['member_limit'] : null,
-                'pending_join_request_count' => 0,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $name = $this->strParam($request, 'name');
+        if ($name !== null && mb_strlen($name) > 32) {
+            throw TelegramApiException::badRequest('invite link name is too long');
         }
-    }
-
-    /**
-     * editChatInviteLink — Edit invite link
-     */
-    public function editChatInviteLink(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $inviteLink = $this->required($request, 'invite_link');
-
-            $existing = $this->db->table('invite_links')
-                ->where('invite_link', $inviteLink)
-                ->first();
-
-            if (!$existing) {
-                return $this->error('Invite link not found', 404);
-            }
-
-            $updates = [];
-            if ($this->input($request, 'name') !== null) {
-                $updates['name'] = $this->input($request, 'name');
-            }
-            if ($this->input($request, 'expire_date') !== null) {
-                $updates['expire_date'] = date('Y-m-d H:i:s', $this->intInput($request, 'expire_date'));
-            }
-            if ($this->input($request, 'member_limit') !== null) {
-                $updates['member_limit'] = $this->intInput($request, 'member_limit');
-            }
-            if ($this->input($request, 'creates_join_request') !== null) {
-                $updates['creates_join_request'] = $this->boolInput($request, 'creates_join_request') ? 1 : 0;
-            }
-
-            if (!empty($updates)) {
-                $this->db->table('invite_links')
-                    ->where('invite_link', $inviteLink)
-                    ->update($updates);
-            }
-
-            return $this->ok([
-                'invite_link' => $inviteLink,
-                'creator' => $this->getBotId($token),
-                'creates_join_request' => (bool) ($updates['creates_join_request'] ?? $existing['creates_join_request']),
-                'is_primary' => (bool) $existing['is_primary'],
-                'is_revoked' => (bool) $existing['is_revoked'],
-                'name' => $updates['name'] ?? $existing['name'],
-                'expire_date' => isset($updates['expire_date']) ? strtotime($updates['expire_date']) : ($existing['expire_date'] ? strtotime($existing['expire_date']) : null),
-                'member_limit' => isset($updates['member_limit']) ? (int) $updates['member_limit'] : ($existing['member_limit'] ? (int) $existing['member_limit'] : null),
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $expireDate = $this->intParam($request, 'expire_date');
+        if ($expireDate !== null && $expireDate <= time()) {
+            throw TelegramApiException::badRequest('invite link expire date is in the past');
         }
-    }
-
-    /**
-     * revokeChatInviteLink — Revoke invite link
-     */
-    public function revokeChatInviteLink(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $inviteLink = $this->required($request, 'invite_link');
-
-            $existing = $this->db->table('invite_links')
-                ->where('invite_link', $inviteLink)
-                ->first();
-
-            if (!$existing) {
-                return $this->error('Invite link not found', 404);
-            }
-
-            $this->db->table('invite_links')
-                ->where('invite_link', $inviteLink)
-                ->update(['is_revoked' => true]);
-
-            return $this->ok([
-                'invite_link' => $inviteLink,
-                'creator' => $this->getBotId($token),
-                'is_primary' => (bool) $existing['is_primary'],
-                'is_revoked' => true,
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $memberLimit = $this->intParam($request, 'member_limit');
+        if ($memberLimit !== null && ($memberLimit < 1 || $memberLimit > 99999)) {
+            throw TelegramApiException::badRequest('member_limit must be between 1 and 99999');
         }
+        $createsJoinRequest = $this->boolParam($request, 'creates_join_request', false);
+        if ($createsJoinRequest && $memberLimit !== null) {
+            throw TelegramApiException::badRequest("member_limit can't be specified if creates_join_request is true");
+        }
+
+        $link = $this->generateInviteLink();
+        $id = $this->db->table('invite_links')->insert([
+            'chat_id' => $chat['id'],
+            'creator_id' => $botId,
+            'invite_link' => $link,
+            'name' => $name === '' ? null : $name,
+            'expire_date' => $expireDate,
+            'member_limit' => $memberLimit,
+            'creates_join_request' => $createsJoinRequest ? 1 : 0,
+            'is_primary' => 0,
+            'is_revoked' => 0,
+            'created_at' => now(),
+        ]);
+        $row = $this->db->table('invite_links')->where('id', $id)->first();
+        return $this->ok($this->ser->chatInviteLink($row));
     }
 
-    /**
-     * approveChatJoinRequest — Approve join request
-     */
-    public function approveChatJoinRequest(Request $request, string $token): Response
+    public function editChatInviteLink(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
-        $userId = $this->required($request, 'user_id');
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage invite links');
+        $inviteLink = (string) $this->strParam($request, 'invite_link', '');
 
-        (new ChatMemberModel())->addMember($chatId, $userId, 'member');
+        $row = $this->db->table('invite_links')
+            ->where('chat_id', $chat['id'])
+            ->where('invite_link', $inviteLink)
+            ->first();
+        if (!$row) {
+            throw TelegramApiException::badRequest('invite link not found');
+        }
+        if ((int) $row['is_revoked'] === 1) {
+            throw TelegramApiException::badRequest('invite link is revoked');
+        }
+
+        $updates = [];
+        if ($request->has('name')) {
+            $name = (string) $this->strParam($request, 'name', '');
+            if (mb_strlen($name) > 32) {
+                throw TelegramApiException::badRequest('invite link name is too long');
+            }
+            $updates['name'] = $name === '' ? null : $name;
+        }
+        if ($request->has('expire_date')) {
+            $expireDate = $this->intParam($request, 'expire_date');
+            if ($expireDate !== null && $expireDate <= time()) {
+                throw TelegramApiException::badRequest('invite link expire date is in the past');
+            }
+            $updates['expire_date'] = $expireDate;
+        }
+        if ($request->has('member_limit')) {
+            $memberLimit = $this->intParam($request, 'member_limit');
+            if ($memberLimit !== null && ($memberLimit < 1 || $memberLimit > 99999)) {
+                throw TelegramApiException::badRequest('member_limit must be between 1 and 99999');
+            }
+            $updates['member_limit'] = $memberLimit;
+        }
+        if ($request->has('creates_join_request')) {
+            $updates['creates_join_request'] = $this->boolParam($request, 'creates_join_request', false) ? 1 : 0;
+        }
+
+        $finalCreatesJoin = (int) ($updates['creates_join_request'] ?? $row['creates_join_request']);
+        $finalMemberLimit = array_key_exists('member_limit', $updates) ? $updates['member_limit'] : $row['member_limit'];
+        if ($finalCreatesJoin === 1 && $finalMemberLimit !== null) {
+            throw TelegramApiException::badRequest("member_limit can't be specified if creates_join_request is true");
+        }
+
+        if ($updates !== []) {
+            $this->db->table('invite_links')->where('id', $row['id'])->update($updates);
+            $row = $this->db->table('invite_links')->where('id', $row['id'])->first();
+        }
+
+        return $this->ok($this->ser->chatInviteLink($row));
+    }
+
+    public function revokeChatInviteLink(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage invite links');
+        $inviteLink = (string) $this->strParam($request, 'invite_link', '');
+
+        $row = $this->db->table('invite_links')
+            ->where('chat_id', $chat['id'])
+            ->where('invite_link', $inviteLink)
+            ->first();
+        if (!$row) {
+            throw TelegramApiException::badRequest('invite link not found');
+        }
+        if ((int) $row['is_revoked'] === 1) {
+            return $this->ok($this->ser->chatInviteLink($row));
+        }
+
+        $this->db->table('invite_links')->where('id', $row['id'])->update(['is_revoked' => 1]);
+
+        // Telegram generates a new primary link automatically when the primary link is revoked.
+        if ((int) $row['is_primary'] === 1) {
+            $newLink = $this->generateInviteLink();
+            $this->db->table('invite_links')->insert([
+                'chat_id' => $chat['id'],
+                'creator_id' => $this->botUserId($request),
+                'invite_link' => $newLink,
+                'is_primary' => 1,
+                'is_revoked' => 0,
+                'creates_join_request' => 0,
+                'created_at' => now(),
+            ]);
+            $this->db->table('chats')->where('id', $chat['id'])->update(['invite_link' => $newLink]);
+        }
+
+        $row['is_revoked'] = 1;
+        return $this->ok($this->ser->chatInviteLink($row));
+    }
+
+    // ==================== JOIN REQUESTS ====================
+
+    public function approveChatJoinRequest(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage join requests');
+        $userId = (int) $this->intParam($request, 'user_id');
+        if (!$this->ser->findUser($userId)) {
+            throw TelegramApiException::badRequest('user not found');
+        }
+        $this->db->table('chat_join_requests')
+            ->where('chat_id', $chat['id'])
+            ->where('user_id', $userId)
+            ->update(['status' => 'approved']);
+
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+        if ($this->access->isActiveMember($member)) {
+            return $this->ok(true);
+        }
+        $this->access->addMember((int) $chat['id'], $userId, 'member');
         return $this->ok(true);
     }
 
-    /**
-     * declineChatJoinRequest — Decline join request
-     */
-    public function declineChatJoinRequest(Request $request, string $token): Response
+    public function declineChatJoinRequest(Request $request, string $token = ''): Response
     {
-        $chatId = $this->required($request, 'chat_id');
-        $userId = $this->required($request, 'user_id');
-
-        (new ChatMemberModel())->removeMember($chatId, $userId);
+        $chat = $this->requireBotAdminChat($request, 'can_invite_users', 'manage join requests');
+        $userId = (int) $this->intParam($request, 'user_id');
+        $this->db->table('chat_join_requests')
+            ->where('chat_id', $chat['id'])
+            ->where('user_id', $userId)
+            ->update(['status' => 'declined']);
         return $this->ok(true);
     }
 
-    /**
-     * banChatMember — Ban a user
-     */
-    public function banChatMember(Request $request, string $token): Response
+    // ==================== LEAVE / STICKER SET ====================
+
+    public function leaveChat(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $userId = $this->required($request, 'user_id');
-            $untilDate = $this->intInput($request, 'until_date');
-            $revokeMessages = $this->boolInput($request, 'revoke_messages', true);
+        $chat = $this->requireChat($this->chatId($request));
+        if ($chat['type'] === 'private') {
+            throw TelegramApiException::badRequest("the bot can't leave private chats");
+        }
+        $botId = $this->botUserId($request);
+        $member = $this->access->requireBotMember($chat, $botId);
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'left',
+            'role' => 'member',
+            'is_member' => 0,
+            'updated_at' => now(),
+        ]);
+        $this->access->refreshMemberCount((int) $chat['id']);
+        return $this->ok(true);
+    }
 
-            $model = new ChatMemberModel();
-            $model->banMember($chatId, $userId, [
-                'until_date' => $untilDate > 0 ? date('Y-m-d H:i:s', $untilDate) : null,
+    public function setChatStickerSet(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'change chat sticker set');
+        $name = (string) $this->strParam($request, 'sticker_set_name', '');
+        $set = $this->db->table('sticker_sets')->where('name', $name)->first();
+        if (!$set) {
+            throw TelegramApiException::badRequest('sticker set not found');
+        }
+        $this->db->table('chats')->where('id', $chat['id'])->update(['sticker_set_name' => $name]);
+        return $this->ok(true);
+    }
+
+    public function deleteChatStickerSet(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_change_info', 'change chat sticker set');
+        $this->db->table('chats')->where('id', $chat['id'])->update(['sticker_set_name' => null]);
+        return $this->ok(true);
+    }
+
+    // ==================== BAN / RESTRICT / PROMOTE ====================
+
+    public function banChatMember(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'ban chat members');
+        $botId = $this->botUserId($request);
+        $userId = (int) $this->intParam($request, 'user_id');
+        $revokeMessages = $this->boolParam($request, 'revoke_messages', false);
+        $untilDate = $this->normalizeUntilDate($this->intParam($request, 'until_date'));
+
+        if ($userId === $botId) {
+            throw TelegramApiException::badRequest("can't ban the bot itself");
+        }
+        $target = $this->access->getMember((int) $chat['id'], $userId);
+        if ($target && $target['status'] === 'creator') {
+            throw TelegramApiException::badRequest("can't remove chat owner");
+        }
+        if ($target && $target['status'] === 'administrator') {
+            $botMember = $this->access->getMember((int) $chat['id'], $botId);
+            if (!$botMember || $botMember['status'] !== 'creator') {
+                throw TelegramApiException::badRequest("can't remove chat administrator");
+            }
+        }
+
+        if ($target) {
+            $this->db->table('chat_members')->where('id', $target['id'])->update([
+                'status' => 'kicked',
+                'role' => 'member',
+                'is_member' => 0,
+                'until_date' => $untilDate,
+                'is_sender_chat' => 0,
+                'updated_at' => now(),
             ]);
+        } else {
+            $this->db->table('chat_members')->insert([
+                'chat_id' => $chat['id'],
+                'user_id' => $userId,
+                'status' => 'kicked',
+                'role' => 'member',
+                'is_member' => 0,
+                'until_date' => $untilDate,
+                'joined_at' => now(),
+            ]);
+        }
 
-            // Optionally revoke all recent messages
-            if ($revokeMessages) {
-                $messageService = new MessageService();
-                // Get message IDs from the last 24 hours for this user in this chat
-                $messages = $this->db->table('messages')
-                    ->where('chat_id', $chatId)
-                    ->where('sender_id', $userId)
-                    ->where('created_at', '>', date('Y-m-d H:i:s', time() - 86400))
-                    ->pluck('id');
+        if ($revokeMessages) {
+            $this->db->table('messages')
+                ->where('chat_id', $chat['id'])
+                ->where('sender_id', $userId)
+                ->whereNull('deleted_at')
+                ->update(['deleted_at' => now()]);
+        }
 
-                if (!empty($messages)) {
-                    $messageService->deleteMessages($chatId, $messages);
+        $this->access->refreshMemberCount((int) $chat['id']);
+        return $this->ok(true);
+    }
+
+    public function unbanChatMember(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'unban chat members');
+        $userId = (int) $this->intParam($request, 'user_id');
+        $onlyIfBanned = $this->boolParam($request, 'only_if_banned', false);
+
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+        if (!$member) {
+            return $this->ok(true);
+        }
+        if ($onlyIfBanned && $member['status'] !== 'kicked') {
+            return $this->ok(true);
+        }
+        if ($member['status'] !== 'kicked') {
+            return $this->ok(true);
+        }
+
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'left',
+            'role' => 'member',
+            'is_member' => 0,
+            'until_date' => null,
+            'updated_at' => now(),
+        ]);
+        $this->access->refreshMemberCount((int) $chat['id']);
+        return $this->ok(true);
+    }
+
+    public function restrictChatMember(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'restrict chat members');
+        $userId = (int) $this->intParam($request, 'user_id');
+        $untilDate = $this->normalizeUntilDate($this->intParam($request, 'until_date'));
+        $permissions = $this->normalizePermissions(
+            $request->input('permissions'),
+            $this->boolParam($request, 'use_independent_chat_permissions', false)
+        );
+
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+        if (!$member || in_array($member['status'], ['left', 'kicked'], true)) {
+            throw TelegramApiException::badRequest('user is not a member of the chat');
+        }
+        if ($member['status'] === 'creator') {
+            throw TelegramApiException::badRequest("can't restrict chat owner");
+        }
+        if ($member['status'] === 'administrator') {
+            throw TelegramApiException::badRequest("can't restrict chat administrator");
+        }
+
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'restricted',
+            'role' => 'member',
+            'is_member' => 1,
+            'permissions' => json_encode($permissions, JSON_UNESCAPED_UNICODE),
+            'until_date' => $untilDate,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    public function promoteChatMember(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_promote_members', 'promote chat members');
+        $userId = (int) $this->intParam($request, 'user_id');
+
+        $member = $this->access->getMember((int) $chat['id'], $userId);
+        if (!$member || in_array($member['status'], ['left', 'kicked'], true)) {
+            throw TelegramApiException::badRequest('user is not a member of the chat');
+        }
+        if ($member['status'] === 'creator') {
+            return $this->ok(true);
+        }
+
+        $rights = [];
+        foreach (self::ADMIN_PERMISSION_FLAGS as $flag) {
+            $rights[$flag] = $this->boolParam($request, $flag, false);
+        }
+        $isAnonymous = $this->boolParam($request, 'is_anonymous', false);
+
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'administrator',
+            'role' => 'admin',
+            'is_anonymous' => $isAnonymous ? 1 : 0,
+            'permissions' => json_encode($rights, JSON_UNESCAPED_UNICODE),
+            'until_date' => null,
+            'is_member' => 1,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    public function banChatSenderChat(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'ban chat sender chats');
+        $senderChatId = (int) $this->intParam($request, 'sender_chat_id');
+        if ($senderChatId === (int) $chat['id']) {
+            throw TelegramApiException::badRequest("can't ban the chat itself");
+        }
+
+        $existing = $this->access->getMember((int) $chat['id'], $senderChatId);
+        $data = [
+            'chat_id' => $chat['id'],
+            'user_id' => $senderChatId,
+            'status' => 'kicked',
+            'role' => 'member',
+            'is_sender_chat' => 1,
+            'is_member' => 0,
+            'until_date' => null,
+            'permissions' => null,
+            'updated_at' => now(),
+        ];
+        if ($existing) {
+            $this->db->table('chat_members')->where('id', $existing['id'])->update($data);
+        } else {
+            $data['joined_at'] = now();
+            $this->db->table('chat_members')->insert($data);
+        }
+        $this->access->refreshMemberCount((int) $chat['id']);
+        return $this->ok(true);
+    }
+
+    public function unbanChatSenderChat(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireBotAdminChat($request, 'can_restrict_members', 'unban chat sender chats');
+        $senderChatId = (int) $this->intParam($request, 'sender_chat_id');
+        $member = $this->access->getMember((int) $chat['id'], $senderChatId);
+        if (!$member || (int) $member['is_sender_chat'] !== 1 || $member['status'] !== 'kicked') {
+            return $this->ok(true);
+        }
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'left',
+            'is_member' => 0,
+            'until_date' => null,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    // ==================== PINNED MESSAGES ====================
+
+    public function pinChatMessage(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireChat($this->chatId($request));
+        $this->requirePinRight($request, $chat);
+        $messageId = (int) $this->intParam($request, 'message_id');
+
+        $message = $this->access->messageByApiId((int) $chat['id'], $messageId);
+        if (!$message) {
+            throw TelegramApiException::badRequest('message to pin not found');
+        }
+
+        $existing = $this->db->table('pinned_messages')
+            ->where('chat_id', $chat['id'])
+            ->where('message_id', $message['id'])
+            ->first();
+        if (!$existing) {
+            $count = $this->db->table('pinned_messages')->where('chat_id', $chat['id'])->count();
+            if ($count >= 50) {
+                throw TelegramApiException::badRequest('pin limit reached');
+            }
+        }
+
+        $this->db->table('pinned_messages')->upsert([
+            'chat_id' => $chat['id'],
+            'message_id' => $message['id'],
+            'pinned_by' => $this->botUserId($request),
+            'disable_notification' => $this->boolParam($request, 'disable_notification', false) ? 1 : 0,
+            'business_connection_id' => $this->strParam($request, 'business_connection_id'),
+            'pinned_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    public function unpinChatMessage(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireChat($this->chatId($request));
+        $this->requirePinRight($request, $chat);
+        $messageId = $this->intParam($request, 'message_id');
+
+        if ($messageId !== null) {
+            $message = $this->access->messageByApiId((int) $chat['id'], $messageId);
+            if ($message) {
+                $this->db->table('pinned_messages')
+                    ->where('chat_id', $chat['id'])
+                    ->where('message_id', $message['id'])
+                    ->delete();
+            }
+            return $this->ok(true);
+        }
+
+        $latest = $this->db->table('pinned_messages')
+            ->where('chat_id', $chat['id'])
+            ->orderBy('id', 'DESC')
+            ->first();
+        if ($latest) {
+            $this->db->table('pinned_messages')->where('id', $latest['id'])->delete();
+        }
+        return $this->ok(true);
+    }
+
+    public function unpinAllChatMessages(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireChat($this->chatId($request));
+        $this->requirePinRight($request, $chat);
+        $this->db->table('pinned_messages')->where('chat_id', $chat['id'])->delete();
+        return $this->ok(true);
+    }
+
+    // ==================== SHARE THEME BACKDROPS ====================
+
+    public function getChatShareThemeBackdrops(Request $request, string $token = ''): Response
+    {
+        $rows = $this->db->table('chat_share_theme_backdrops')->orderBy('sort', 'ASC')->orderBy('id', 'ASC')->get();
+        $backdrops = [];
+        foreach ($rows as $row) {
+            $backdrop = json_decode_array($row['backdrop'] ?? null, []);
+            $backdrops[] = [
+                'id' => (int) $row['id'],
+                'name' => (string) $row['name'],
+                'colors' => $this->backdropColors(is_array($backdrop) ? $backdrop : []),
+            ];
+        }
+        return $this->ok(['backdrops' => $backdrops]);
+    }
+
+    // ==================== PRIVATE HELPERS ====================
+
+    /**
+     * In groups/channels the bot needs can_pin_messages (or can_edit_messages for channels);
+     * in private chats no extra right is needed.
+     */
+    private function requirePinRight(Request $request, array $chat): void
+    {
+        $botId = $this->botUserId($request);
+        if ($chat['type'] === 'private') {
+            $this->access->requireBotMember($chat, $botId);
+            return;
+        }
+        $permission = $chat['type'] === 'channel' ? 'can_edit_messages' : 'can_pin_messages';
+        try {
+            $this->access->requireBotAdmin($chat, $botId, $permission, 'pin messages');
+        } catch (TelegramApiException $e) {
+            // Channel admins with can_pin_messages or supergroup admins with can_edit_messages are also accepted.
+            $member = $this->access->getMember((int) $chat['id'], $botId);
+            $fallback = $chat['type'] === 'channel' ? 'can_pin_messages' : 'can_edit_messages';
+            if (!$this->access->isAdmin($member) || !$this->access->hasPermission($member, $fallback)) {
+                throw $e;
+            }
+        }
+    }
+
+    /** Normalize & validate a menu_button object. */
+    private function normalizeMenuButton(mixed $raw): array
+    {
+        if ($raw === null) {
+            return ['type' => 'default'];
+        }
+        if (is_string($raw)) {
+            $raw = json_decode($raw, true);
+        }
+        if (!is_array($raw) || empty($raw['type'])) {
+            throw TelegramApiException::badRequest("can't parse menu_button");
+        }
+        $type = (string) $raw['type'];
+        if ($type === 'default' || $type === 'commands') {
+            return ['type' => $type];
+        }
+        if ($type === 'web_app') {
+            $url = $raw['web_app']['url'] ?? null;
+            if (!is_string($url) || $url === '' || empty($raw['text'])) {
+                throw TelegramApiException::badRequest('menu_button web_app must contain text and web_app.url');
+            }
+            return [
+                'type' => 'web_app',
+                'text' => (string) $raw['text'],
+                'web_app' => ['url' => $url],
+            ];
+        }
+        throw TelegramApiException::badRequest('unsupported menu_button type');
+    }
+
+    /** Normalize ChatPermissions input into a full boolean map. */
+    private function normalizePermissions(mixed $raw, bool $independent): array
+    {
+        if (is_string($raw)) {
+            $raw = json_decode($raw, true);
+        }
+        if (!is_array($raw)) {
+            throw TelegramApiException::badRequest("can't parse permissions");
+        }
+        $out = [];
+        foreach (array_keys(ChatAccessService::defaultPermissions()) as $flag) {
+            $value = $raw[$flag] ?? false;
+            $out[$flag] = is_bool($value) ? $value : filter_var($value, FILTER_VALIDATE_BOOLEAN);
+        }
+        if (!$independent) {
+            if ($out['can_send_other_messages'] || $out['can_add_web_page_previews']) {
+                foreach (['can_send_messages', 'can_send_audios', 'can_send_documents', 'can_send_photos', 'can_send_videos', 'can_send_video_notes', 'can_send_voice_notes'] as $flag) {
+                    $out[$flag] = true;
                 }
             }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+            if ($out['can_send_polls']) {
+                $out['can_send_messages'] = true;
+            }
         }
+        return $out;
     }
 
-    /**
-     * unbanChatMember — Unban a user
-     * Supports only_if_banned parameter — only unbans if user is currently banned
-     */
-    public function unbanChatMember(Request $request, string $token): Response
+    /** Telegram treats bans/restrictions shorter than 30s or longer than 366 days as permanent. */
+    private function normalizeUntilDate(?int $until): ?int
     {
-        $chatId = $this->required($request, 'chat_id');
-        $userId = $this->required($request, 'user_id');
-        $onlyIfBanned = $this->boolInput($request, 'only_if_banned');
-
-        $member = (new ChatMemberModel())->getMember($chatId, $userId);
-
-        // If only_if_banned is set, only proceed if user is currently banned
-        if ($onlyIfBanned && (!$member || $member['status'] !== 'kicked')) {
-            return $this->ok(true);
+        if ($until === null || $until <= 0) {
+            return null;
         }
-
-        (new ChatMemberModel())->removeMember($chatId, $userId);
-        return $this->ok(true);
+        $diff = $until - time();
+        if ($diff > 366 * 86400 || $diff < 30) {
+            return null;
+        }
+        return $until;
     }
 
-    /**
-     * banChatSenderChat — Ban a channel chat in a supergroup or channel
-     */
-    public function banChatSenderChat(Request $request, string $token): Response
+    private function generateInviteLink(): string
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderChatId = $this->required($request, 'sender_chat_id');
-            $untilDate = $this->intInput($request, 'until_date');
-
-            (new ChatMemberModel())->banMember($chatId, $senderChatId, [
-                'until_date' => $untilDate ? date('Y-m-d H:i:s', $untilDate) : null,
-                'is_sender_chat' => true,
-            ]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $hash = '';
+            for ($i = 0; $i < 22; $i++) {
+                $hash .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+            }
+            $link = 'https://t.me/+' . $hash;
+            if (!$this->db->table('invite_links')->where('invite_link', $link)->exists()) {
+                return $link;
+            }
         }
+        throw new \RuntimeException('Failed to generate a unique invite link');
     }
 
     /**
-     * unbanChatSenderChat — Unban a previously banned channel chat
-     */
-    public function unbanChatSenderChat(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $senderChatId = $this->required($request, 'sender_chat_id');
-
-            (new ChatMemberModel())->removeMember($chatId, $senderChatId);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * restrictChatMember — Restrict a member
-     */
-    public function restrictChatMember(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $userId = $this->required($request, 'user_id');
-            $permissionsRaw = $this->required($request, 'permissions');
-            $permissions = is_string($permissionsRaw) ? json_decode($permissionsRaw, true) : $permissionsRaw;
-
-            (new ChatMemberModel())->updateMember($chatId, $userId, [
-                'restricted_until' => $this->intInput($request, 'until_date') ? date('Y-m-d H:i:s', $this->intInput($request, 'until_date')) : null,
-                'restricted_permissions' => json_encode($permissions),
-                'use_independent_chat_permissions' => $this->boolInput($request, 'use_independent_chat_permissions'),
-            ]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * promoteChatMember — Promote user to admin with granular permissions
+     * Build UniqueGiftBackdropColors (4 ints) from a stored backdrop JSON.
      *
-     * All 17 permission flags from Telegram Bot API are supported.
-     * Stored as JSON in chat_members.admin_permissions.
-     * When no flags are passed, defaults to all true (full admin).
+     * @return array{center_color:int, edge_color:int, symbol_color:int, text_color:int}
      */
-    public function promoteChatMember(Request $request, string $token): Response
+    private function backdropColors(array $backdrop): array
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $userId = $this->required($request, 'user_id');
+        $colors = $backdrop['colors'] ?? null;
+        if (is_array($colors) && isset($colors['center_color'])) {
+            return [
+                'center_color' => (int) ($colors['center_color'] ?? 0),
+                'edge_color' => (int) ($colors['edge_color'] ?? 0),
+                'symbol_color' => (int) ($colors['symbol_color'] ?? 0),
+                'text_color' => (int) ($colors['text_color'] ?? 0),
+            ];
+        }
 
-            // Collect all permission flags (only set explicit Booleans)
-            $permissions = [];
-            foreach ([
-                'is_anonymous', 'can_manage_chat', 'can_delete_messages',
-                'can_manage_video_chats', 'can_restrict_members', 'can_promote_members',
-                'can_change_info', 'can_invite_users', 'can_post_stories',
-                'can_edit_stories', 'can_delete_stories', 'can_post_messages',
-                'can_edit_messages', 'can_pin_messages', 'can_manage_topics',
-                'can_manage_direct_messages', 'can_manage_tags',
-            ] as $flag) {
-                $val = $request->input($flag);
-                if ($val !== null) {
-                    $permissions[$flag] = filter_var($val, FILTER_VALIDATE_BOOLEAN);
+        $palette = [];
+        if (is_array($colors)) {
+            foreach ($colors as $c) {
+                if (is_string($c)) {
+                    $palette[] = $this->hexToInt($c);
                 }
             }
-
-            $model = new ChatMemberModel();
-
-            // If no explicit flags, grant full admin (Telegram default behavior)
-            if (empty($permissions)) {
-                $model->setRole($chatId, $userId, 'admin');
-                $model->updateMember($chatId, $userId, ['admin_permissions' => null]);
-                return $this->ok(true);
-            }
-
-            $model->updateMember($chatId, $userId, [
-                'role' => 'admin',
-                'admin_permissions' => json_encode($permissions),
-            ]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        } elseif (isset($backdrop['color']) && is_string($backdrop['color'])) {
+            $palette[] = $this->hexToInt($backdrop['color']);
         }
+        $center = $palette[0] ?? 0x5288C1;
+        $edge = $palette[1] ?? $center;
+        return [
+            'center_color' => $center,
+            'edge_color' => $edge,
+            'symbol_color' => 0xFFFFFF,
+            'text_color' => 0xFFFFFF,
+        ];
     }
 
-    /**
-     * pinChatMessage — Pin a message
-     */
-    public function pinChatMessage(Request $request, string $token): Response
+    private function hexToInt(string $hex): int
     {
-        $chatId = $this->required($request, 'chat_id');
-        $messageId = $this->required($request, 'message_id');
-
-        $this->db->table('pinned_messages')->insert([
-            'chat_id' => $chatId,
-            'message_id' => $messageId,
-            'pinned_by' => $this->getBotId($token),
-        ]);
-        return $this->ok(true);
-    }
-
-    /**
-     * unpinChatMessage — Unpin a message
-     */
-    public function unpinChatMessage(Request $request, string $token): Response
-    {
-        $chatId = $this->required($request, 'chat_id');
-        $messageId = $this->input($request, 'message_id');
-
-        $query = $this->db->table('pinned_messages')
-            ->where('chat_id', $chatId);
-
-        if ($messageId) {
-            $query->where('message_id', $messageId);
+        $hex = ltrim(trim($hex), '#');
+        if (strlen($hex) === 3) {
+            $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
         }
-
-        $query->delete();
-        return $this->ok(true);
+        return ctype_xdigit($hex) && strlen($hex) === 6 ? (int) hexdec($hex) : 0;
     }
-
-    /**
-     * unpinAllChatMessages — Unpin all messages
-     */
-    public function unpinAllChatMessages(Request $request, string $token): Response
-    {
-        $chatId = $this->required($request, 'chat_id');
-        $this->db->table('pinned_messages')
-            ->where('chat_id', $chatId)
-            ->delete();
-        return $this->ok(true);
-    }
-
-    /**
-     * leaveChat — Leave a chat
-     */
-    public function leaveChat(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            (new ChatMemberModel())->removeMember($chatId, $this->getBotId($token));
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * setChatStickerSet — Set sticker set for chat
-     */
-    public function setChatStickerSet(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $stickerSetName = $this->required($request, 'sticker_set_name');
-
-            $this->chatModel->update($chatId, ['sticker_set_name' => $stickerSetName]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * deleteChatStickerSet — Delete sticker set from chat
-     */
-    public function deleteChatStickerSet(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $this->chatModel->update($chatId, ['sticker_set_name' => null]);
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    }
+}

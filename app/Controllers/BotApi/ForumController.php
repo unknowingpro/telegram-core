@@ -3,319 +3,323 @@ declare(strict_types=1);
 
 namespace App\Controllers\BotApi;
 
-use App\Core\BaseController;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\TelegramApiException;
 
 /**
- * Forum controller — forum topic management
- * Mirrors Telegram Bot API forum methods exactly
+ * Forum topic methods (Bot API 10.5).
+ * Every topic operation is scoped to both chat_id and message_thread_id.
  */
-class ForumController extends BaseController
+class ForumController extends BotApiController
 {
-    /**
-     * createForumTopic — Create a forum topic
-     */
-    public function createForumTopic(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $name = $this->required($request, 'name');
+    private const ICON_COLORS = [7322096, 16766590, 13338331, 9367192, 16749490, 16478047];
+    private const DEFAULT_ICON_COLOR = 7322096;
 
-            $topicId = $this->db->table('forum_topics')->insert([
-                'chat_id' => $chatId,
+    // ==================== TOPIC METHODS ====================
+
+    /** createForumTopic — returns ForumTopic. */
+    public function createForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $name = trim((string) $this->strParam($request, 'name', ''));
+        $length = mb_strlen($name);
+        if ($length < 1 || $length > 128) {
+            throw TelegramApiException::badRequest('topic name must be 1-128 characters long');
+        }
+
+        $iconColor = $this->intParam($request, 'icon_color');
+        if ($iconColor === null) {
+            $iconColor = self::DEFAULT_ICON_COLOR;
+        }
+        if (!in_array($iconColor, self::ICON_COLORS, true)) {
+            throw TelegramApiException::badRequest('invalid topic icon_color');
+        }
+        $iconEmojiId = $this->strParam($request, 'icon_custom_emoji_id');
+        if ($iconEmojiId === '') {
+            $iconEmojiId = null;
+        }
+
+        $threadId = $this->db->transaction(function ($db) use ($chat, $name, $iconColor, $iconEmojiId): int {
+            $db->raw('SELECT id FROM chats WHERE id = ? FOR UPDATE', [$chat['id']]);
+            $max = $db->rawFetch(
+                'SELECT COALESCE(MAX(message_thread_id), 0) AS m FROM forum_topics WHERE chat_id = ?',
+                [$chat['id']]
+            );
+            $next = max(1, ((int) ($max['m'] ?? 0)) + 1);
+            $db->table('forum_topics')->insert([
+                'chat_id' => $chat['id'],
+                'message_thread_id' => $next,
                 'name' => $name,
-                'icon_color' => $this->intInput($request, 'icon_color'),
-                'icon_custom_emoji_id' => $this->input($request, 'icon_custom_emoji_id'),
+                'icon_color' => $iconColor,
+                'icon_custom_emoji_id' => $iconEmojiId,
                 'is_hidden' => 0,
+                'is_closed' => 0,
+                'is_general' => 0,
+                'created_at' => now(),
             ]);
+            return $next;
+        });
 
-            return $this->ok([
-                'message_thread_id' => (int) $topicId,
-                'name' => $name,
-                'icon_color' => $this->intInput($request, 'icon_color', 0x6FB9F0),
-            ]);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $topic = [
+            'message_thread_id' => $threadId,
+            'name' => $name,
+            'icon_color' => $iconColor,
+        ];
+        if ($iconEmojiId !== null) {
+            $topic['icon_custom_emoji_id'] = $iconEmojiId;
         }
+
+        return $this->ok($topic);
     }
 
-    /**
-     * editForumTopic — Edit forum topic
-     */
-    public function editForumTopic(Request $request, string $token): Response
+    public function editForumTopic(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageThreadId = $this->required($request, 'message_thread_id');
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $threadId = (int) $this->intParam($request, 'message_thread_id');
+        $topic = $this->requireTopic((int) $chat['id'], $threadId);
 
-            $updates = [];
-            if ($this->input($request, 'name') !== null) {
-                $updates['name'] = $this->input($request, 'name');
+        $updates = [];
+        if ($request->has('name')) {
+            $name = trim((string) $this->strParam($request, 'name', ''));
+            if ($name !== '') {
+                if (mb_strlen($name) > 128) {
+                    throw TelegramApiException::badRequest('topic name is too long');
+                }
+                $updates['name'] = $name;
             }
-            if ($this->input($request, 'icon_custom_emoji_id') !== null) {
-                $updates['icon_custom_emoji_id'] = $this->input($request, 'icon_custom_emoji_id');
+        }
+        if ($request->has('icon_custom_emoji_id')) {
+            $emojiId = (string) $this->strParam($request, 'icon_custom_emoji_id', '');
+            $updates['icon_custom_emoji_id'] = $emojiId === '' ? null : $emojiId;
+        }
+
+        if ($updates !== []) {
+            $this->db->table('forum_topics')->where('id', $topic['id'])->update($updates);
+        }
+        return $this->ok(true);
+    }
+
+    public function closeForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $threadId = (int) $this->intParam($request, 'message_thread_id');
+        $topic = $this->requireTopic((int) $chat['id'], $threadId);
+        $this->db->table('forum_topics')->where('id', $topic['id'])->update(['is_closed' => 1]);
+        return $this->ok(true);
+    }
+
+    public function reopenForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $threadId = (int) $this->intParam($request, 'message_thread_id');
+        $topic = $this->requireTopic((int) $chat['id'], $threadId);
+        $this->db->table('forum_topics')->where('id', $topic['id'])->update(['is_closed' => 0]);
+        return $this->ok(true);
+    }
+
+    public function deleteForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_delete_messages', 'delete messages');
+        $threadId = (int) $this->intParam($request, 'message_thread_id');
+        $topic = $this->requireTopic((int) $chat['id'], $threadId);
+
+        $this->db->transaction(function ($db) use ($chat, $topic, $threadId): void {
+            $messages = $db->table('messages')
+                ->where('chat_id', $chat['id'])
+                ->where('message_thread_id', $threadId)
+                ->get();
+            if ($messages !== []) {
+                $internalIds = array_map(static fn (array $m): int => (int) $m['id'], $messages);
+                foreach (array_chunk($internalIds, 500) as $chunk) {
+                    $db->table('pinned_messages')
+                        ->where('chat_id', $chat['id'])
+                        ->whereIn('message_id', $chunk)
+                        ->delete();
+                }
             }
-            // Note: is_hidden can only be changed via hide/unhideGeneralForumTopic methods
-            // as per Telegram Bot API specification
+            $db->table('messages')
+                ->where('chat_id', $chat['id'])
+                ->where('message_thread_id', $threadId)
+                ->whereNull('deleted_at')
+                ->update(['deleted_at' => now()]);
+            $db->table('forum_topics')->where('id', $topic['id'])->delete();
+        });
 
-            if (!empty($updates)) {
-                $this->db->table('forum_topics')
-                    ->where('id', $messageThreadId)
-                    ->update($updates);
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $this->ok(true);
     }
 
-    /**
-     * closeForumTopic — Close a forum topic
-     */
-    public function closeForumTopic(Request $request, string $token): Response
+    public function unpinAllForumTopicMessages(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageThreadId = $this->required($request, 'message_thread_id');
+        $chat = $this->requireForumChat($request, 'can_pin_messages', 'unpin messages');
+        $threadId = (int) $this->intParam($request, 'message_thread_id');
+        $this->requireTopic((int) $chat['id'], $threadId);
 
-            $this->db->table('forum_topics')
-                ->where('id', $messageThreadId)
-                ->update(['icon_color' => null]); // mark as closed via icon_color=null
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * reopenForumTopic — Reopen a forum topic
-     */
-    public function reopenForumTopic(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageThreadId = $this->required($request, 'message_thread_id');
-
-            $this->db->table('forum_topics')
-                ->where('id', $messageThreadId)
-                ->update(['icon_color' => $this->intInput($request, 'icon_color', 0x6FB9F0)]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * deleteForumTopic — Delete a forum topic
-     */
-    public function deleteForumTopic(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageThreadId = $this->required($request, 'message_thread_id');
-
-            $this->db->table('forum_topics')
-                ->where('id', $messageThreadId)
-                ->delete();
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * unpinAllForumTopicMessages — Unpin all messages in topic
-     */
-    public function unpinAllForumTopicMessages(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-            $messageThreadId = $this->required($request, 'message_thread_id');
-
-            // Get message IDs for this topic
-            $messageIds = $this->db->table('messages')
-                ->where('chat_id', $chatId)
-                ->where('message_thread_id', $messageThreadId)
-                ->pluck('id');
-
-            // Delete pinned messages for this topic
-            if (!empty($messageIds)) {
-                $this->db->table('pinned_messages')
-                    ->where('chat_id', $chatId)
-                    ->whereIn('message_id', $messageIds)
-                    ->delete();
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
-    }
-
-    /**
-     * getForumTopicIconStickers — Get forum topic icon stickers
-     */
-    public function getForumTopicIconStickers(Request $request, string $token): Response
-    {
-        // Return all stickers that can be used as forum topic icons
-        $stickers = $this->db->table('stickers')
-            ->where('type', 'custom_emoji')
-            ->limit(100)
+        $internalIds = $this->db->table('messages')
+            ->where('chat_id', $chat['id'])
+            ->where('message_thread_id', $threadId)
             ->get();
-
-        $result = array_map(fn($s) => [
-            'file_id' => $s['file_id'],
-            'file_unique_id' => $s['file_unique_id'],
-            'type' => $s['type'],
-            'width' => (int) $s['width'],
-            'height' => (int) $s['height'],
-            'is_animated' => (bool) $s['is_animated'],
-            'is_video' => (bool) $s['is_video'],
-            'emoji' => $s['emoji'],
-            'file_size' => (int) ($s['file_size'] ?? 0),
-        ], $stickers);
-
-        return $this->ok($result);
-    }
-
-    /**
-     * hideGeneralForumTopic — Hide general forum topic
-     */
-    public function hideGeneralForumTopic(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-
-            $this->db->table('forum_topics')
-                ->where('chat_id', $chatId)
-                ->where('name', 'General')
-                ->update(['is_hidden' => 1]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $ids = array_map(static fn (array $m): int => (int) $m['id'], $internalIds);
+        foreach (array_chunk($ids, 500) as $chunk) {
+            $this->db->table('pinned_messages')
+                ->where('chat_id', $chat['id'])
+                ->whereIn('message_id', $chunk)
+                ->delete();
         }
+
+        return $this->ok(true);
     }
 
-    /**
-     * unhideGeneralForumTopic — Unhide general forum topic
-     */
-    public function unhideGeneralForumTopic(Request $request, string $token): Response
+    /** getForumTopicIconStickers — fixed catalog of custom emoji stickers usable as topic icons. */
+    public function getForumTopicIconStickers(Request $request, string $token = ''): Response
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-
-            $this->db->table('forum_topics')
-                ->where('chat_id', $chatId)
-                ->where('name', 'General')
-                ->where('is_hidden', 1)
-                ->update(['is_hidden' => 0]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $catalog = [
+            ['5368324170671202286', '📌'], ['5368324170671202287', '🔥'], ['5368324170671202288', '⭐'],
+            ['5368324170671202289', '📢'], ['5368324170671202290', '💡'], ['5368324170671202291', '✅'],
+            ['5368324170671202292', '🎯'], ['5368324170671202293', '📚'], ['5368324170671202294', '🎮'],
+            ['5368324170671202295', '🎵'], ['5368324170671202296', '⚽'], ['5368324170671202297', '🎉'],
+        ];
+        $stickers = [];
+        foreach ($catalog as [$customEmojiId, $emoji]) {
+            $stickers[] = [
+                'file_id' => 'forum_icon_' . $customEmojiId,
+                'file_unique_id' => 'forum_icon_u_' . substr($customEmojiId, -8),
+                'type' => 'custom_emoji',
+                'width' => 100,
+                'height' => 100,
+                'is_animated' => false,
+                'is_video' => false,
+                'emoji' => $emoji,
+                'set_name' => 'forum_topic_icons',
+                'custom_emoji_id' => $customEmojiId,
+            ];
         }
+        return $this->ok($stickers);
     }
 
-    /**
-     * editGeneralForumTopic — Edit general forum topic
-     */
-    public function editGeneralForumTopic(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
+    // ==================== GENERAL TOPIC ====================
 
-            $updates = [];
-            if ($this->input($request, 'name') !== null) {
-                $updates['name'] = $this->input($request, 'name');
+    public function hideGeneralForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+        // Hiding automatically closes an open General topic.
+        $this->db->table('forum_topics')->where('id', $general['id'])->update([
+            'is_hidden' => 1,
+            'is_closed' => 1,
+        ]);
+        return $this->ok(true);
+    }
+
+    public function unhideGeneralForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+        $this->db->table('forum_topics')->where('id', $general['id'])->update(['is_hidden' => 0]);
+        return $this->ok(true);
+    }
+
+    public function editGeneralForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+        $name = trim((string) $this->strParam($request, 'name', ''));
+        $length = mb_strlen($name);
+        if ($length < 1 || $length > 128) {
+            throw TelegramApiException::badRequest('topic name must be 1-128 characters long');
+        }
+        $this->db->table('forum_topics')->where('id', $general['id'])->update(['name' => $name]);
+        return $this->ok(true);
+    }
+
+    public function closeGeneralForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+        $this->db->table('forum_topics')->where('id', $general['id'])->update(['is_closed' => 1]);
+        return $this->ok(true);
+    }
+
+    public function reopenGeneralForumTopic(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_manage_topics', 'manage topics');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+        // Reopening also unhides a hidden General topic.
+        $this->db->table('forum_topics')->where('id', $general['id'])->update([
+            'is_closed' => 0,
+            'is_hidden' => 0,
+        ]);
+        return $this->ok(true);
+    }
+
+    public function unpinAllGeneralForumTopicMessages(Request $request, string $token = ''): Response
+    {
+        $chat = $this->requireForumChat($request, 'can_pin_messages', 'unpin messages');
+        $general = $this->requireGeneralTopic((int) $chat['id']);
+
+        $rows = $this->db->table('messages')
+            ->where('chat_id', $chat['id'])
+            ->where('message_thread_id', $general['message_thread_id'])
+            ->get();
+        $ids = array_map(static fn (array $m): int => (int) $m['id'], $rows);
+        foreach (array_chunk($ids, 500) as $chunk) {
+            $this->db->table('pinned_messages')
+                ->where('chat_id', $chat['id'])
+                ->whereIn('message_id', $chunk)
+                ->delete();
+        }
+
+        return $this->ok(true);
+    }
+
+    // ==================== PRIVATE HELPERS ====================
+
+    /**
+     * Resolve chat_id and enforce forum rules:
+     *  - forum supergroup: bot must be an administrator with $permission;
+     *  - private chat: bot needs has_topics_enabled and must be a member.
+     */
+    private function requireForumChat(Request $request, string $permission, string $action): array
+    {
+        $chat = $this->requireChat($this->chatId($request));
+        $botId = $this->botUserId($request);
+
+        if ($chat['type'] === 'private') {
+            $this->access->requireBotMember($chat, $botId);
+            if (empty($this->bot($request)['has_topics_enabled'])) {
+                throw TelegramApiException::badRequest('the chat is not a forum');
             }
-
-            if (!empty($updates)) {
-                $this->db->table('forum_topics')
-                    ->where('chat_id', $chatId)
-                    ->where('name', 'General')
-                    ->update($updates);
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+            return $chat;
         }
+
+        if ($chat['type'] !== 'supergroup' || empty($chat['is_forum'])) {
+            throw TelegramApiException::badRequest('the chat is not a forum');
+        }
+        $this->access->requireBotAdmin($chat, $botId, $permission, $action);
+        return $chat;
     }
 
-    /**
-     * closeGeneralForumTopic — Close general forum topic
-     */
-    public function closeGeneralForumTopic(Request $request, string $token): Response
+    private function requireTopic(int $chatId, int $threadId): array
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-
-            $this->db->table('forum_topics')
-                ->where('chat_id', $chatId)
-                ->where('name', 'General')
-                ->update(['icon_color' => null]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $topic = $this->db->table('forum_topics')
+            ->where('chat_id', $chatId)
+            ->where('message_thread_id', $threadId)
+            ->first();
+        if (!$topic) {
+            throw TelegramApiException::badRequest('topic not found');
         }
+        return $topic;
     }
 
-    /**
-     * reopenGeneralForumTopic — Reopen general forum topic
-     */
-    public function reopenGeneralForumTopic(Request $request, string $token): Response
+    private function requireGeneralTopic(int $chatId): array
     {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-
-            $this->db->table('forum_topics')
-                ->where('chat_id', $chatId)
-                ->where('name', 'General')
-                ->update(['icon_color' => 0x6FB9F0]);
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
+        $topic = $this->db->table('forum_topics')
+            ->where('chat_id', $chatId)
+            ->where('is_general', 1)
+            ->first();
+        if (!$topic) {
+            throw TelegramApiException::badRequest('general topic not found');
         }
-    }
-
-    /**
-     * unpinAllGeneralForumTopicMessages — Unpin all general topic messages
-     */
-    public function unpinAllGeneralForumTopicMessages(Request $request, string $token): Response
-    {
-        try {
-            $chatId = $this->required($request, 'chat_id');
-
-            // Get message IDs for the general topic (both hidden and visible)
-            $messageIds = $this->db->table('messages')
-                ->where('chat_id', $chatId)
-                ->whereIn('message_thread_id', function($query) use ($chatId) {
-                    $query->select('id')
-                        ->from('forum_topics')
-                        ->where('chat_id', $chatId)
-                        ->where('name', 'General');
-                })
-                ->pluck('id');
-
-            // Delete pinned messages for the general topic
-            if (!empty($messageIds)) {
-                $this->db->table('pinned_messages')
-                    ->where('chat_id', $chatId)
-                    ->whereIn('message_id', $messageIds)
-                    ->delete();
-            }
-
-            return $this->ok(true);
-        } catch (\InvalidArgumentException $e) {
-            return $this->error($e->getMessage(), 400);
-        }
+        return $topic;
     }
 }
