@@ -12,6 +12,7 @@ use App\Services\BotApi\TelegramSerializer;
 use App\Services\BotApi\UpdateQueue;
 use App\Services\Messaging\EphemeralMessageService;
 use App\Services\Messaging\ForwardService;
+use App\Services\Messaging\JsonHelper;
 use App\Services\Messaging\MediaContentBuilder;
 use App\Services\Messaging\PollBuilder;
 use App\Services\Messaging\RichContentBuilder;
@@ -24,6 +25,8 @@ use App\Services\Messaging\TextEntityParser;
  */
 class MessagingService
 {
+    use JsonHelper;
+
     private Database $db;
     private TelegramSerializer $ser;
     private ChatAccessService $access;
@@ -50,12 +53,12 @@ class MessagingService
         $this->polls = new PollBuilder($this->db, $this->ser, $this->parser);
         $this->rich = new RichContentBuilder($this->parser);
         $this->ephemeral = new EphemeralMessageService($this->db, $this->access);
-        $this->forward = new ForwardService($this, $this->ser);
-    }
-
-    public function db(): Database
-    {
-        return $this->db;
+        $this->forward = new ForwardService(
+            $this->ser,
+            fn (Request $r, int $chatId, int $botId, ?array &$options = null): array => $this->buildSendPayload($r, $chatId, $botId, $options),
+            fn (string $text, ?string $parseMode = null, ?array $entities = null): array => $this->parseTextEntities($text, $parseMode, $entities),
+            fn (int $chatId, int $botId, string $type, array $payload, array $options = []): array => $this->createMessage($chatId, $botId, $type, $payload, $options)
+        );
     }
 
     // ------------------------------------------------------------------
@@ -318,14 +321,9 @@ class MessagingService
         return $fresh ?? $row;
     }
 
-    public function nextEphemeralId(int $chatId): int
-    {
-        return $this->ephemeral->nextEphemeralId($chatId);
-    }
-
     public function json(mixed $value): string
     {
-        return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+        return $this->encodeJson($value);
     }
 
     // ------------------------------------------------------------------
@@ -340,19 +338,6 @@ class MessagingService
     public function parseTextEntities(string $text, ?string $parseMode = null, ?array $entities = null): array
     {
         return $this->parser->parseTextEntities($text, $parseMode, $entities);
-    }
-
-    /**
-     * Resolve a raw InputFile-ish value (upload array, attach://, file_id, URL) to a media row.
-     */
-    public function resolveMediaValue(mixed $value, Request $r, int $botId, string $prefix): array
-    {
-        return $this->media->resolveMediaValue($value, $r, $botId, $prefix);
-    }
-
-    public function buildThumbnail(mixed $value, Request $r, int $botId): ?array
-    {
-        return $this->media->buildThumbnail($value, $r, $botId);
     }
 
     /**
@@ -392,12 +377,6 @@ class MessagingService
     // ------------------------------------------------------------------
     // Forward / copy (delegates)
     // ------------------------------------------------------------------
-
-    /** Build a MessageOrigin object for a forwarded message. */
-    public function forwardOrigin(array $source, int $botId): array
-    {
-        return $this->forward->forwardOrigin($source, $botId);
-    }
 
     /**
      * Forward one message row into the target chat. Returns the new messages row.

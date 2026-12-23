@@ -12,6 +12,8 @@ use App\Services\BotApi\TelegramSerializer;
  */
 class PollBuilder
 {
+    use JsonHelper;
+
     private Database $db;
     private TelegramSerializer $ser;
     private TextEntityParser $parser;
@@ -138,8 +140,8 @@ class PollBuilder
         $row = [
             'chat_id' => $chatId,
             'question' => $questionText,
-            'question_entities' => $questionEntities ? $this->json($questionEntities) : null,
-            'options' => $this->json($options),
+            'question_entities' => $questionEntities ? $this->encodeJson($questionEntities) : null,
+            'options' => $this->encodeJson($options),
             'total_voter_count' => 0,
             'is_anonymous' => $anonymous ? 1 : 0,
             'type' => $type,
@@ -147,15 +149,15 @@ class PollBuilder
             'allows_revoting' => $revoting ? 1 : 0,
             'members_only' => $membersOnly ? 1 : 0,
             'correct_option_id' => $correctIds[0] ?? null,
-            'correct_option_ids' => $correctIds ? $this->json($correctIds) : null,
+            'correct_option_ids' => $correctIds ? $this->encodeJson($correctIds) : null,
             'explanation' => $explanation,
-            'explanation_entities' => $explanationEntities ? $this->json($explanationEntities) : null,
-            'explanation_media' => isset($input['explanation_media']) && is_array($input['explanation_media']) ? $this->json($input['explanation_media']) : null,
+            'explanation_entities' => $explanationEntities ? $this->encodeJson($explanationEntities) : null,
+            'explanation_media' => isset($input['explanation_media']) && is_array($input['explanation_media']) ? $this->encodeJson($input['explanation_media']) : null,
             'description' => $description,
-            'description_entities' => $descriptionEntities ? $this->json($descriptionEntities) : null,
+            'description_entities' => $descriptionEntities ? $this->encodeJson($descriptionEntities) : null,
             'open_period' => $openPeriod,
             'close_date' => $closeDate ?? ($openPeriod !== null ? time() + $openPeriod : null),
-            'country_codes' => isset($input['country_codes']) && is_array($input['country_codes']) ? $this->json($input['country_codes']) : null,
+            'country_codes' => isset($input['country_codes']) && is_array($input['country_codes']) ? $this->encodeJson($input['country_codes']) : null,
             'is_closed' => $isClosed ? 1 : 0,
             'created_at' => now(),
         ];
@@ -170,10 +172,5 @@ class PollBuilder
         }
 
         return ['poll_id' => $pollId, 'poll' => $poll];
-    }
-
-    private function json(mixed $value): string
-    {
-        return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
     }
 }

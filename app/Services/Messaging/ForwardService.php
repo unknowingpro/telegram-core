@@ -6,21 +6,29 @@ namespace App\Services\Messaging;
 use App\Core\Request;
 use App\Core\TelegramApiException;
 use App\Services\BotApi\TelegramSerializer;
-use App\Services\MessagingService;
 
 /**
  * Forward / copy message helpers: MessageOrigin building and cloning a source
- * message row into a target chat through the MessagingService facade.
+ * message row into a target chat through narrow messaging collaborators.
  */
 class ForwardService
 {
-    private MessagingService $msg;
     private TelegramSerializer $ser;
+    private \Closure $buildPayload;
+    private \Closure $parseEntities;
+    private \Closure $createMessage;
 
-    public function __construct(MessagingService $msg, TelegramSerializer $ser)
+    /**
+     * @param callable(Request, int, int, ?array): array $buildPayload builds the shared send payload
+     * @param callable(string, ?string, ?array): array $parseEntities parses text with mode/entities
+     * @param callable(int, int, string, array, array): array $createMessage persists a message row
+     */
+    public function __construct(TelegramSerializer $ser, callable $buildPayload, callable $parseEntities, callable $createMessage)
     {
-        $this->msg = $msg;
         $this->ser = $ser;
+        $this->buildPayload = \Closure::fromCallable($buildPayload);
+        $this->parseEntities = \Closure::fromCallable($parseEntities);
+        $this->createMessage = \Closure::fromCallable($createMessage);
     }
 
     /** Build a MessageOrigin object for a forwarded message. */
@@ -70,7 +78,7 @@ class ForwardService
     public function forwardOne(array $source, int $toChatId, int $botId, Request $r, ?array $options = null): array
     {
         $options ??= [];
-        $payload = $this->msg->buildSendPayload($r, $toChatId, $botId, $opts);
+        $payload = ($this->buildPayload)($r, $toChatId, $botId, $opts);
         // buildSendPayload sets ephemeral/suggested options; forwards don't use ephemeral params.
         unset($opts['ephemeral'], $opts['suggested_post']);
 
@@ -95,7 +103,7 @@ class ForwardService
             $payload['media_group_id'] = null; // forwarded messages start a new album-less message
         }
 
-        $row = $this->msg->createMessage($toChatId, $botId, $contentType, $payload, $opts);
+        $row = ($this->createMessage)($toChatId, $botId, $contentType, $payload, $opts);
         return $row;
     }
 
@@ -105,7 +113,7 @@ class ForwardService
     public function copyOne(array $source, int $toChatId, int $botId, Request $r, bool $removeCaption = false, ?array $override = null): array
     {
         $override ??= [];
-        $payload = $this->msg->buildSendPayload($r, $toChatId, $botId, $opts);
+        $payload = ($this->buildPayload)($r, $toChatId, $botId, $opts);
         unset($opts['ephemeral'], $opts['suggested_post']);
 
         $contentType = (string) ($source['content_type'] ?: 'text');
@@ -126,7 +134,7 @@ class ForwardService
 
         // copyMessage caption override (parse caption_entities with the requested parse_mode)
         if (array_key_exists('caption', $override) && $override['caption'] !== null) {
-            [$cap, $capEnt] = $this->msg->parseTextEntities(
+            [$cap, $capEnt] = ($this->parseEntities)(
                 (string) $override['caption'],
                 isset($override['parse_mode']) && is_string($override['parse_mode']) ? $override['parse_mode'] : null,
                 isset($override['caption_entities']) && is_array($override['caption_entities']) ? $override['caption_entities'] : null
@@ -141,6 +149,6 @@ class ForwardService
             $payload['show_caption_above_media'] = !empty($override['show_caption_above_media']);
         }
 
-        return $this->msg->createMessage($toChatId, $botId, $contentType, $payload, $opts);
+        return ($this->createMessage)($toChatId, $botId, $contentType, $payload, $opts);
     }
 }

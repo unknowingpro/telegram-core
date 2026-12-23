@@ -14,6 +14,8 @@ use App\Services\BotApi\ChatAccessService;
  */
 class EphemeralMessageService
 {
+    use JsonHelper;
+
     private Database $db;
     private ChatAccessService $access;
 
@@ -97,7 +99,7 @@ class EphemeralMessageService
             if (array_key_exists($col, $changes)) {
                 $value = $changes[$col];
                 $metaChanges[$col] = in_array($col, ['entities', 'caption_entities', 'reply_markup', 'link_preview_options', 'content_data'], true)
-                    ? ($value === null ? null : $this->json($value))
+                    ? ($value === null ? null : $this->encodeJson($value))
                     : $value;
             }
         }
@@ -108,15 +110,10 @@ class EphemeralMessageService
             $rowChanges = $changes;
             foreach (['entities', 'caption_entities', 'reply_markup', 'link_preview_options', 'content_data'] as $col) {
                 if (array_key_exists($col, $rowChanges) && is_array($rowChanges[$col])) {
-                    $rowChanges[$col] = $this->json($rowChanges[$col]);
+                    $rowChanges[$col] = $this->encodeJson($rowChanges[$col]);
                 }
             }
             $this->db->table('messages')->where('id', $found['message']['id'])->update($rowChanges);
         }
-    }
-
-    private function json(mixed $value): string
-    {
-        return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
     }
 }

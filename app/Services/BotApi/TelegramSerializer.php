@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Services\BotApi;
 
 use App\Core\Database;
+use App\Services\ChatPermissionService;
 
 /**
  * Builds exact Telegram Bot API objects (User, Chat, ChatFullInfo, ChatMember,
@@ -169,7 +170,7 @@ class TelegramSerializer
         $out['max_reaction_count'] = (int) ($chat['max_reaction_count'] ?? 11);
 
         $giftTypes = json_decode_array($chat['accepted_gift_types'] ?? null, []);
-        $out['accepted_gift_types'] = array_merge(ChatAccessService::defaultAcceptedGiftTypes(), is_array($giftTypes) ? $giftTypes : []);
+        $out['accepted_gift_types'] = array_merge(ChatPermissionService::defaultAcceptedGiftTypes(), is_array($giftTypes) ? $giftTypes : []);
 
         if (!empty($chat['description'])) {
             $out['description'] = (string) $chat['description'];
@@ -204,13 +205,13 @@ class TelegramSerializer
             $row = $this->db->table('chat_permissions')->where('chat_id', $chat['id'])->first();
             if ($row) {
                 $perms = [];
-                foreach (array_keys(ChatAccessService::defaultPermissions()) as $flag) {
+                foreach (array_keys(ChatPermissionService::defaultPermissions()) as $flag) {
                     $perms[$flag] = (bool) ($row[$flag] ?? true);
                 }
             }
         }
         if ($perms) {
-            $out['permissions'] = array_merge(ChatAccessService::defaultPermissions(), $perms);
+            $out['permissions'] = array_merge(ChatPermissionService::defaultPermissions(), $perms);
         }
 
         $extra = json_decode_array($chat['extra'] ?? null, []);
@@ -244,23 +245,17 @@ class TelegramSerializer
                 return $out;
 
             case 'administrator':
-                $required = [
-                    'can_manage_chat', 'can_delete_messages', 'can_manage_video_chats',
-                    'can_restrict_members', 'can_promote_members', 'can_change_info',
-                    'can_invite_users', 'can_post_stories', 'can_edit_stories',
-                    'can_delete_stories', 'can_send_welcome_messages',
-                ];
                 $out = [
                     'status' => 'administrator',
                     'user' => $user,
                     'can_be_edited' => false,
                     'is_anonymous' => (bool) ($member['is_anonymous'] ?? false),
                 ];
-                $defaults = ChatAccessService::defaultAdminRights();
-                foreach ($required as $flag) {
+                $defaults = ChatPermissionService::defaultAdminRights();
+                foreach (array_diff(ChatPermissionService::DEFAULT_RIGHTS_REQUIRED, ['is_anonymous']) as $flag) {
                     $out[$flag] = (bool) ($rights[$flag] ?? $defaults[$flag] ?? false);
                 }
-                foreach (['can_post_messages', 'can_edit_messages', 'can_pin_messages', 'can_manage_topics', 'can_manage_direct_messages', 'can_manage_tags'] as $flag) {
+                foreach (ChatPermissionService::DEFAULT_RIGHTS_OPTIONAL as $flag) {
                     if (!empty($rights[$flag])) {
                         $out[$flag] = true;
                     }
@@ -271,18 +266,12 @@ class TelegramSerializer
                 return $out;
 
             case 'restricted':
-                $flags = [
-                    'can_send_messages', 'can_send_audios', 'can_send_documents', 'can_send_photos',
-                    'can_send_videos', 'can_send_video_notes', 'can_send_voice_notes', 'can_send_polls',
-                    'can_send_other_messages', 'can_add_web_page_previews', 'can_react_to_messages',
-                    'can_edit_tag', 'can_change_info', 'can_invite_users', 'can_pin_messages', 'can_manage_topics',
-                ];
                 $out = [
                     'status' => 'restricted',
                     'user' => $user,
                     'is_member' => (bool) ($member['is_member'] ?? true),
                 ];
-                foreach ($flags as $flag) {
+                foreach (array_keys(ChatPermissionService::defaultPermissions()) as $flag) {
                     $out[$flag] = (bool) ($rights[$flag] ?? true);
                 }
                 $out['until_date'] = (int) ($member['until_date'] ?? 0);

@@ -13,10 +13,12 @@ use App\Services\ChatPermissionService;
 class ChatAccessService
 {
     private Database $db;
+    private ChatPermissionService $permissions;
 
     public function __construct(?Database $db = null)
     {
         $this->db = $db ?? Database::getInstance();
+        $this->permissions = new ChatPermissionService($this->db);
     }
 
     public function findChat(int $chatId): ?array
@@ -181,7 +183,7 @@ class ChatAccessService
 
     public function isAdmin(?array $member): bool
     {
-        return $member !== null && in_array($member['status'], ['creator', 'administrator'], true);
+        return $member !== null && $this->permissions->isAdmin($member);
     }
 
     /** @return array<string, bool> */
@@ -199,14 +201,7 @@ class ChatAccessService
 
     public function hasPermission(array $member, string $permission): bool
     {
-        if ($member['status'] === 'creator') {
-            return true;
-        }
-        if ($member['status'] !== 'administrator') {
-            return false;
-        }
-        $rights = $this->memberRights($member);
-        return !empty($rights[$permission]);
+        return $this->permissions->hasRight($member, $permission);
     }
 
     /** Bot must be an active member of the chat. Returns the chat row and the bot member row. */

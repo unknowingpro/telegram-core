@@ -180,10 +180,21 @@ class ChatPermissionService
     public function legacyPermissionColumns(array $permissions): array
     {
         return [
-            'can_send_media' => ($permissions['can_send_audios'] || $permissions['can_send_documents'] || $permissions['can_send_photos'] || $permissions['can_send_videos']) ? 1 : 0,
-            'can_send_other' => ($permissions['can_send_other_messages'] || $permissions['can_add_web_page_previews']) ? 1 : 0,
+            'can_send_media' => $this->anyFlagEnabled($permissions, self::MEDIA_SEND_FLAGS) ? 1 : 0,
+            'can_send_other' => $this->anyFlagEnabled($permissions, self::OTHER_SEND_FLAGS) ? 1 : 0,
             'can_add_members' => $permissions['can_invite_users'] ? 1 : 0,
         ];
+    }
+
+    /** True when at least one of the listed flags is truthy in a permissions map. */
+    private function anyFlagEnabled(array $permissions, array $flags): bool
+    {
+        foreach ($flags as $flag) {
+            if (!empty($permissions[$flag])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
