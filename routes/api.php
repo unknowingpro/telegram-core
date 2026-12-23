@@ -119,55 +119,67 @@ $router->group('/bot', function (Router $router) {
     // MediaController
     $router->match(['GET', 'POST'], '/{token}/getFile', 'App\\Controllers\\BotApi\\MediaController@getFile');
 
-    // MessagingController
-    $router->match(['GET', 'POST'], '/{token}/copyMessage', 'App\\Controllers\\BotApi\\MessagingController@copyMessage');
-    $router->match(['GET', 'POST'], '/{token}/copyMessages', 'App\\Controllers\\BotApi\\MessagingController@copyMessages');
-    $router->match(['GET', 'POST'], '/{token}/deleteAllMessageReactions', 'App\\Controllers\\BotApi\\MessagingController@deleteAllMessageReactions');
-    $router->match(['GET', 'POST'], '/{token}/deleteEphemeralMessage', 'App\\Controllers\\BotApi\\MessagingController@deleteEphemeralMessage');
-    $router->match(['GET', 'POST'], '/{token}/deleteMessage', 'App\\Controllers\\BotApi\\MessagingController@deleteMessage');
-    $router->match(['GET', 'POST'], '/{token}/deleteMessageReaction', 'App\\Controllers\\BotApi\\MessagingController@deleteMessageReaction');
-    $router->match(['GET', 'POST'], '/{token}/deleteMessages', 'App\\Controllers\\BotApi\\MessagingController@deleteMessages');
-    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageCaption', 'App\\Controllers\\BotApi\\MessagingController@editEphemeralMessageCaption');
-    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageMedia', 'App\\Controllers\\BotApi\\MessagingController@editEphemeralMessageMedia');
-    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageReplyMarkup', 'App\\Controllers\\BotApi\\MessagingController@editEphemeralMessageReplyMarkup');
-    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageText', 'App\\Controllers\\BotApi\\MessagingController@editEphemeralMessageText');
-    $router->match(['GET', 'POST'], '/{token}/editMessageCaption', 'App\\Controllers\\BotApi\\MessagingController@editMessageCaption');
-    $router->match(['GET', 'POST'], '/{token}/editMessageChecklist', 'App\\Controllers\\BotApi\\MessagingController@editMessageChecklist');
-    $router->match(['GET', 'POST'], '/{token}/editMessageLiveLocation', 'App\\Controllers\\BotApi\\MessagingController@editMessageLiveLocation');
-    $router->match(['GET', 'POST'], '/{token}/editMessageMedia', 'App\\Controllers\\BotApi\\MessagingController@editMessageMedia');
-    $router->match(['GET', 'POST'], '/{token}/editMessageReplyMarkup', 'App\\Controllers\\BotApi\\MessagingController@editMessageReplyMarkup');
-    $router->match(['GET', 'POST'], '/{token}/editMessageText', 'App\\Controllers\\BotApi\\MessagingController@editMessageText');
-    $router->match(['GET', 'POST'], '/{token}/editMessageWidgetData', 'App\\Controllers\\BotApi\\MessagingController@editMessageWidgetData');
-    $router->match(['GET', 'POST'], '/{token}/editSharedWidgetData', 'App\\Controllers\\BotApi\\MessagingController@editSharedWidgetData');
-    $router->match(['GET', 'POST'], '/{token}/forwardMessage', 'App\\Controllers\\BotApi\\MessagingController@forwardMessage');
-    $router->match(['GET', 'POST'], '/{token}/forwardMessages', 'App\\Controllers\\BotApi\\MessagingController@forwardMessages');
-    $router->match(['GET', 'POST'], '/{token}/sendAnimation', 'App\\Controllers\\BotApi\\MessagingController@sendAnimation');
-    $router->match(['GET', 'POST'], '/{token}/sendAudio', 'App\\Controllers\\BotApi\\MessagingController@sendAudio');
-    $router->match(['GET', 'POST'], '/{token}/sendChatAction', 'App\\Controllers\\BotApi\\MessagingController@sendChatAction');
-    $router->match(['GET', 'POST'], '/{token}/sendChecklist', 'App\\Controllers\\BotApi\\MessagingController@sendChecklist');
-    $router->match(['GET', 'POST'], '/{token}/sendContact', 'App\\Controllers\\BotApi\\MessagingController@sendContact');
-    $router->match(['GET', 'POST'], '/{token}/sendDice', 'App\\Controllers\\BotApi\\MessagingController@sendDice');
-    $router->match(['GET', 'POST'], '/{token}/sendDocument', 'App\\Controllers\\BotApi\\MessagingController@sendDocument');
-    $router->match(['GET', 'POST'], '/{token}/sendLivePhoto', 'App\\Controllers\\BotApi\\MessagingController@sendLivePhoto');
-    $router->match(['GET', 'POST'], '/{token}/sendLocation', 'App\\Controllers\\BotApi\\MessagingController@sendLocation');
-    $router->match(['GET', 'POST'], '/{token}/sendMediaGroup', 'App\\Controllers\\BotApi\\MessagingController@sendMediaGroup');
-    $router->match(['GET', 'POST'], '/{token}/sendMessage', 'App\\Controllers\\BotApi\\MessagingController@sendMessage');
-    $router->match(['GET', 'POST'], '/{token}/sendMessageDraft', 'App\\Controllers\\BotApi\\MessagingController@sendMessageDraft');
-    $router->match(['GET', 'POST'], '/{token}/sendPaidMedia', 'App\\Controllers\\BotApi\\MessagingController@sendPaidMedia');
-    $router->match(['GET', 'POST'], '/{token}/sendPhoto', 'App\\Controllers\\BotApi\\MessagingController@sendPhoto');
-    $router->match(['GET', 'POST'], '/{token}/sendPoll', 'App\\Controllers\\BotApi\\MessagingController@sendPoll');
-    $router->match(['GET', 'POST'], '/{token}/sendRichMessage', 'App\\Controllers\\BotApi\\MessagingController@sendRichMessage');
-    $router->match(['GET', 'POST'], '/{token}/sendRichMessageDraft', 'App\\Controllers\\BotApi\\MessagingController@sendRichMessageDraft');
-    $router->match(['GET', 'POST'], '/{token}/sendSharedWidget', 'App\\Controllers\\BotApi\\MessagingController@sendSharedWidget');
-    $router->match(['GET', 'POST'], '/{token}/sendSticker', 'App\\Controllers\\BotApi\\MessagingController@sendSticker');
-    $router->match(['GET', 'POST'], '/{token}/sendVenue', 'App\\Controllers\\BotApi\\MessagingController@sendVenue');
-    $router->match(['GET', 'POST'], '/{token}/sendVideo', 'App\\Controllers\\BotApi\\MessagingController@sendVideo');
-    $router->match(['GET', 'POST'], '/{token}/sendVideoNote', 'App\\Controllers\\BotApi\\MessagingController@sendVideoNote');
-    $router->match(['GET', 'POST'], '/{token}/sendVoice', 'App\\Controllers\\BotApi\\MessagingController@sendVoice');
-    $router->match(['GET', 'POST'], '/{token}/sendWidget', 'App\\Controllers\\BotApi\\MessagingController@sendWidget');
-    $router->match(['GET', 'POST'], '/{token}/setMessageReaction', 'App\\Controllers\\BotApi\\MessagingController@setMessageReaction');
-    $router->match(['GET', 'POST'], '/{token}/stopMessageLiveLocation', 'App\\Controllers\\BotApi\\MessagingController@stopMessageLiveLocation');
-    $router->match(['GET', 'POST'], '/{token}/stopPoll', 'App\\Controllers\\BotApi\\MessagingController@stopPoll');
+    // MessageSendController
+    $router->match(['GET', 'POST'], '/{token}/sendAnimation', 'App\\Controllers\\BotApi\\MessageSendController@sendAnimation');
+    $router->match(['GET', 'POST'], '/{token}/sendAudio', 'App\\Controllers\\BotApi\\MessageSendController@sendAudio');
+    $router->match(['GET', 'POST'], '/{token}/sendDocument', 'App\\Controllers\\BotApi\\MessageSendController@sendDocument');
+    $router->match(['GET', 'POST'], '/{token}/sendLivePhoto', 'App\\Controllers\\BotApi\\MessageSendController@sendLivePhoto');
+    $router->match(['GET', 'POST'], '/{token}/sendMediaGroup', 'App\\Controllers\\BotApi\\MessageSendController@sendMediaGroup');
+    $router->match(['GET', 'POST'], '/{token}/sendMessage', 'App\\Controllers\\BotApi\\MessageSendController@sendMessage');
+    $router->match(['GET', 'POST'], '/{token}/sendPaidMedia', 'App\\Controllers\\BotApi\\MessageSendController@sendPaidMedia');
+    $router->match(['GET', 'POST'], '/{token}/sendPhoto', 'App\\Controllers\\BotApi\\MessageSendController@sendPhoto');
+    $router->match(['GET', 'POST'], '/{token}/sendSticker', 'App\\Controllers\\BotApi\\MessageSendController@sendSticker');
+    $router->match(['GET', 'POST'], '/{token}/sendVideo', 'App\\Controllers\\BotApi\\MessageSendController@sendVideo');
+    $router->match(['GET', 'POST'], '/{token}/sendVideoNote', 'App\\Controllers\\BotApi\\MessageSendController@sendVideoNote');
+    $router->match(['GET', 'POST'], '/{token}/sendVoice', 'App\\Controllers\\BotApi\\MessageSendController@sendVoice');
+
+    // MessageContentController
+    $router->match(['GET', 'POST'], '/{token}/sendChatAction', 'App\\Controllers\\BotApi\\MessageContentController@sendChatAction');
+    $router->match(['GET', 'POST'], '/{token}/sendChecklist', 'App\\Controllers\\BotApi\\MessageContentController@sendChecklist');
+    $router->match(['GET', 'POST'], '/{token}/sendContact', 'App\\Controllers\\BotApi\\MessageContentController@sendContact');
+    $router->match(['GET', 'POST'], '/{token}/sendDice', 'App\\Controllers\\BotApi\\MessageContentController@sendDice');
+    $router->match(['GET', 'POST'], '/{token}/sendLocation', 'App\\Controllers\\BotApi\\MessageContentController@sendLocation');
+    $router->match(['GET', 'POST'], '/{token}/sendMessageDraft', 'App\\Controllers\\BotApi\\MessageContentController@sendMessageDraft');
+    $router->match(['GET', 'POST'], '/{token}/sendPoll', 'App\\Controllers\\BotApi\\MessageContentController@sendPoll');
+    $router->match(['GET', 'POST'], '/{token}/sendRichMessage', 'App\\Controllers\\BotApi\\MessageContentController@sendRichMessage');
+    $router->match(['GET', 'POST'], '/{token}/sendRichMessageDraft', 'App\\Controllers\\BotApi\\MessageContentController@sendRichMessageDraft');
+    $router->match(['GET', 'POST'], '/{token}/sendVenue', 'App\\Controllers\\BotApi\\MessageContentController@sendVenue');
+
+    // MessageForwardController
+    $router->match(['GET', 'POST'], '/{token}/copyMessage', 'App\\Controllers\\BotApi\\MessageForwardController@copyMessage');
+    $router->match(['GET', 'POST'], '/{token}/copyMessages', 'App\\Controllers\\BotApi\\MessageForwardController@copyMessages');
+    $router->match(['GET', 'POST'], '/{token}/forwardMessage', 'App\\Controllers\\BotApi\\MessageForwardController@forwardMessage');
+    $router->match(['GET', 'POST'], '/{token}/forwardMessages', 'App\\Controllers\\BotApi\\MessageForwardController@forwardMessages');
+
+    // MessageEditController
+    $router->match(['GET', 'POST'], '/{token}/deleteMessage', 'App\\Controllers\\BotApi\\MessageEditController@deleteMessage');
+    $router->match(['GET', 'POST'], '/{token}/deleteMessages', 'App\\Controllers\\BotApi\\MessageEditController@deleteMessages');
+    $router->match(['GET', 'POST'], '/{token}/editMessageCaption', 'App\\Controllers\\BotApi\\MessageEditController@editMessageCaption');
+    $router->match(['GET', 'POST'], '/{token}/editMessageChecklist', 'App\\Controllers\\BotApi\\MessageEditController@editMessageChecklist');
+    $router->match(['GET', 'POST'], '/{token}/editMessageLiveLocation', 'App\\Controllers\\BotApi\\MessageEditController@editMessageLiveLocation');
+    $router->match(['GET', 'POST'], '/{token}/editMessageMedia', 'App\\Controllers\\BotApi\\MessageEditController@editMessageMedia');
+    $router->match(['GET', 'POST'], '/{token}/editMessageReplyMarkup', 'App\\Controllers\\BotApi\\MessageEditController@editMessageReplyMarkup');
+    $router->match(['GET', 'POST'], '/{token}/editMessageText', 'App\\Controllers\\BotApi\\MessageEditController@editMessageText');
+    $router->match(['GET', 'POST'], '/{token}/stopMessageLiveLocation', 'App\\Controllers\\BotApi\\MessageEditController@stopMessageLiveLocation');
+    $router->match(['GET', 'POST'], '/{token}/stopPoll', 'App\\Controllers\\BotApi\\MessageEditController@stopPoll');
+
+    // MessageReactionController
+    $router->match(['GET', 'POST'], '/{token}/deleteAllMessageReactions', 'App\\Controllers\\BotApi\\MessageReactionController@deleteAllMessageReactions');
+    $router->match(['GET', 'POST'], '/{token}/deleteMessageReaction', 'App\\Controllers\\BotApi\\MessageReactionController@deleteMessageReaction');
+    $router->match(['GET', 'POST'], '/{token}/setMessageReaction', 'App\\Controllers\\BotApi\\MessageReactionController@setMessageReaction');
+
+    // MessageWidgetController
+    $router->match(['GET', 'POST'], '/{token}/editMessageWidgetData', 'App\\Controllers\\BotApi\\MessageWidgetController@editMessageWidgetData');
+    $router->match(['GET', 'POST'], '/{token}/editSharedWidgetData', 'App\\Controllers\\BotApi\\MessageWidgetController@editSharedWidgetData');
+    $router->match(['GET', 'POST'], '/{token}/sendSharedWidget', 'App\\Controllers\\BotApi\\MessageWidgetController@sendSharedWidget');
+    $router->match(['GET', 'POST'], '/{token}/sendWidget', 'App\\Controllers\\BotApi\\MessageWidgetController@sendWidget');
+
+    // EphemeralMessageController
+    $router->match(['GET', 'POST'], '/{token}/deleteEphemeralMessage', 'App\\Controllers\\BotApi\\EphemeralMessageController@deleteEphemeralMessage');
+    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageCaption', 'App\\Controllers\\BotApi\\EphemeralMessageController@editEphemeralMessageCaption');
+    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageMedia', 'App\\Controllers\\BotApi\\EphemeralMessageController@editEphemeralMessageMedia');
+    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageReplyMarkup', 'App\\Controllers\\BotApi\\EphemeralMessageController@editEphemeralMessageReplyMarkup');
+    $router->match(['GET', 'POST'], '/{token}/editEphemeralMessageText', 'App\\Controllers\\BotApi\\EphemeralMessageController@editEphemeralMessageText');
 
     // MiscellaneousController
     $router->match(['GET', 'POST'], '/{token}/answerChatJoinRequestQuery', 'App\\Controllers\\BotApi\\MiscellaneousController@answerChatJoinRequestQuery');
