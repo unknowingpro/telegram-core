@@ -8,6 +8,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
 use App\Services\BotApi\ChatAccessService;
+use App\Services\ChatPermissionService;
 use App\Services\ClientApi\ClientService;
 
 /**
@@ -16,11 +17,13 @@ use App\Services\ClientApi\ClientService;
 class ChatController extends ClientApiController
 {
     private ClientService $chats;
+    private ChatPermissionService $permissions;
 
     public function __construct()
     {
         parent::__construct();
         $this->chats = new ClientService($this->db);
+        $this->permissions = new ChatPermissionService($this->db);
     }
 
     /** GET /api/chats — chats of the current user with last message and unread count. */
@@ -225,7 +228,7 @@ class ChatController extends ClientApiController
         }
 
         // Check the invite right before resolving the target user (no username oracle).
-        if (!$this->canInvite($chat, $member)) {
+        if (!$this->permissions->canInvite($chat, $member)) {
             throw TelegramApiException::forbidden('not enough rights to invite users');
         }
 
@@ -251,22 +254,6 @@ class ChatController extends ClientApiController
         $this->access->refreshMemberCount($chatId);
         $fresh = $this->access->getMember($chatId, $targetId);
         return $this->ok($this->ser->chatMember($fresh));
-    }
-
-    private function canInvite(array $chat, array $member): bool
-    {
-        if ($this->isAdmin($member)) {
-            return true;
-        }
-        if ($chat['type'] === 'channel') {
-            return false;
-        }
-        $perms = json_decode_array($chat['permissions'] ?? null, []);
-        if ($perms !== []) {
-            return !empty($perms['can_invite_users']);
-        }
-        $permRow = $this->db->table('chat_permissions')->where('chat_id', $chat['id'])->first();
-        return (bool) ($permRow['can_invite_users'] ?? false);
     }
 
     /** DELETE /api/chats/{id}/members/{userId} */

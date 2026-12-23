@@ -6,6 +6,8 @@ namespace App\Controllers\ClientApi;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\ChatPermissionService;
+use App\Services\ClientApi\ClientInputSanitizer;
 use App\Services\ClientApi\ClientMediaService;
 use App\Services\MessageMutationService;
 
@@ -16,27 +18,18 @@ use App\Services\MessageMutationService;
  */
 class MessageController extends ClientApiController
 {
-    /** Required send permission flag and label per message content type. */
-    private const SEND_PERMISSIONS = [
-        'text' => ['can_send_messages', 'text messages'],
-        'photo' => ['can_send_photos', 'photos'],
-        'video' => ['can_send_videos', 'videos'],
-        'animation' => ['can_send_videos', 'animations'],
-        'video_note' => ['can_send_video_notes', 'video notes'],
-        'audio' => ['can_send_audios', 'audios'],
-        'voice' => ['can_send_voice_notes', 'voice notes'],
-        'document' => ['can_send_documents', 'documents'],
-        'sticker' => ['can_send_other_messages', 'stickers'],
-    ];
-
     private MessageMutationService $mutations;
     private ClientMediaService $media;
+    private ClientInputSanitizer $sanitizer;
+    private ChatPermissionService $permissions;
 
     public function __construct()
     {
         parent::__construct();
         $this->mutations = new MessageMutationService($this->db, $this->ser, $this->queue);
         $this->media = new ClientMediaService($this->db);
+        $this->sanitizer = new ClientInputSanitizer();
+        $this->permissions = new ChatPermissionService($this->db);
     }
 
     /** GET /api/chats/{id}/messages?limit=&before_id=&after_id= */
@@ -89,8 +82,8 @@ class MessageController extends ClientApiController
         $uid = $this->userId($request);
         $chatId = (int) $chat['id'];
 
-        $mediaType = $this->requestedMediaType($request);
-        $this->assertCanSend($chat, $member, $mediaType ?? 'text');
+        $mediaType = $this->media->requestedType($request);
+        $this->permissions->assertClientCanSend($chat, $member, $mediaType ?? 'text');
         if ($mediaType !== null) {
             return $this->storeMedia($request, $chatId, $uid, $mediaType);
         }
@@ -112,11 +105,11 @@ class MessageController extends ClientApiController
 
         $replyMarkup = $this->jsonArrayInput($request, 'reply_markup');
         if ($replyMarkup !== null) {
-            $payload['reply_markup'] = $this->sanitizeReplyMarkup($replyMarkup);
+            $payload['reply_markup'] = $this->sanitizer->sanitizeReplyMarkup($replyMarkup);
         }
         $entities = $this->jsonArrayInput($request, 'entities');
         if ($entities !== null) {
-            $payload['entities'] = $this->sanitizeEntities($entities, $text);
+            $payload['entities'] = $this->sanitizer->sanitizeEntities($entities, $text);
         }
         $linkPreview = $this->jsonArrayInput($request, 'link_preview_options');
         if ($linkPreview !== null) {
@@ -128,57 +121,6 @@ class MessageController extends ClientApiController
 
         $stored = $this->messages->create($chatId, $uid, $payload, ['content_type' => 'text']);
         return $this->ok($this->ser->message($stored));
-    }
-
-    /**
-     * Detect a media message request and return its media type, or null for a text message.
-     * Media is requested by a "type" (or "media_type") param, an uploaded file field, or file_id.
-     */
-    private function requestedMediaType(Request $request): ?string
-    {
-        $raw = $request->input('type');
-        if ($raw === null || $raw === '') {
-            $raw = $request->input('media_type');
-        }
-        if ($raw !== null && $raw !== '' && !is_string($raw)) {
-            throw TelegramApiException::badRequest('invalid media type');
-        }
-        $type = is_string($raw) ? strtolower(trim($raw)) : '';
-        $fileIdIn = $request->input('file_id');
-        $mediaIn = $request->input('media');
-
-        $hasMedia = ($raw !== null && $raw !== '')
-            || $this->hasUploadedFile($request, 'file')
-            || ($fileIdIn !== null && $fileIdIn !== '')
-            || ($mediaIn !== null && $mediaIn !== '');
-        if (!$hasMedia) {
-            foreach (ClientMediaService::MEDIA_TYPES as $candidate) {
-                if ($this->hasUploadedFile($request, $candidate)) {
-                    $hasMedia = true;
-                    if ($type === '') {
-                        $type = $candidate;
-                    }
-                    break;
-                }
-            }
-        }
-        if (!$hasMedia) {
-            return null;
-        }
-        if ($type === '') {
-            throw TelegramApiException::badRequest('type is required for media messages');
-        }
-        if (!in_array($type, ClientMediaService::MEDIA_TYPES, true)) {
-            throw TelegramApiException::badRequest('invalid media type');
-        }
-        return $type;
-    }
-
-    /** True when the request carries an actual upload in $field (not an empty file input). */
-    private function hasUploadedFile(Request $request, string $field): bool
-    {
-        $file = $request->file($field);
-        return $file !== null && (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE;
     }
 
     private function storeMedia(Request $request, int $chatId, int $uid, string $type): Response
@@ -195,7 +137,7 @@ class MessageController extends ClientApiController
             }
             $entitiesRaw = $this->jsonArrayInput($request, 'caption_entities');
             if ($entitiesRaw !== null) {
-                $captionEntities = $this->sanitizeEntities($entitiesRaw, $caption);
+                $captionEntities = $this->sanitizer->sanitizeEntities($entitiesRaw, $caption);
             }
         } else {
             $entitiesRaw = $this->jsonArrayInput($request, 'caption_entities');
@@ -207,7 +149,7 @@ class MessageController extends ClientApiController
         // Validate message metadata before resolving the media so a rejected send never stores an upload.
         $replyId = $this->resolveReplyTo($request, $chatId);
         $replyMarkup = $this->jsonArrayInput($request, 'reply_markup');
-        $sanitizedMarkup = $replyMarkup !== null ? $this->sanitizeReplyMarkup($replyMarkup) : null;
+        $sanitizedMarkup = $replyMarkup !== null ? $this->sanitizer->sanitizeReplyMarkup($replyMarkup) : null;
 
         $media = $this->media->resolveForMessage($request, $uid, $type);
         $payload = $this->media->buildMessagePayload($type, $request, $uid, (string) $media['file_id'], $captionEntities);
@@ -244,56 +186,6 @@ class MessageController extends ClientApiController
         return (int) $replyRaw;
     }
 
-    private function assertCanSend(array $chat, array $member, string $contentType = 'text'): void
-    {
-        if ($chat['type'] === 'channel') {
-            if (!$this->isAdmin($member)) {
-                throw TelegramApiException::forbidden("you can't post messages in this channel");
-            }
-            if ($member['status'] === 'administrator' && !$this->hasRight($member, 'can_post_messages')) {
-                $rights = json_decode_array($member['permissions'] ?? null, []);
-                if (array_key_exists('can_post_messages', $rights) && !$rights['can_post_messages']) {
-                    throw TelegramApiException::forbidden('not enough rights to post messages in this channel');
-                }
-            }
-            return;
-        }
-
-        [$flag, $label] = self::SEND_PERMISSIONS[$contentType] ?? self::SEND_PERMISSIONS['text'];
-
-        if ($member['status'] === 'restricted') {
-            $rights = json_decode_array($member['permissions'] ?? null, []);
-            if ($this->permissionValue($rights, $flag) === false) {
-                throw TelegramApiException::forbidden("not enough rights to send {$label} to the chat");
-            }
-        }
-
-        if ($this->isAdmin($member)) {
-            return;
-        }
-        $chatPermissions = json_decode_array($chat['permissions'] ?? null, []);
-        $allowed = $this->permissionValue($chatPermissions, $flag);
-        if ($allowed === null) {
-            $permRow = $this->db->table('chat_permissions')->where('chat_id', $chat['id'])->first();
-            if ($permRow && array_key_exists($flag, $permRow)) {
-                $allowed = (bool) $permRow[$flag];
-            }
-        }
-        if ($allowed === false) {
-            throw TelegramApiException::forbidden("not enough rights to send {$label} to the chat");
-        }
-    }
-
-    /** Read a boolean permission flag from a permissions map; null when the flag is absent. */
-    private function permissionValue(array $permissions, string $flag): ?bool
-    {
-        if (!array_key_exists($flag, $permissions)) {
-            return null;
-        }
-        $value = $permissions[$flag];
-        return is_bool($value) ? $value : filter_var($value, FILTER_VALIDATE_BOOLEAN);
-    }
-
     /**
      * POST|PATCH|PUT /api/chats/{id}/messages/{messageId}
      * Edits text on text messages ({text}) or caption on media messages ({caption}).
@@ -325,7 +217,7 @@ class MessageController extends ClientApiController
 
             // Replace entities on every text edit (omitted entities clear previous formatting, like editMessageText).
             $entities = $this->jsonArrayInput($request, 'entities');
-            $clean = $entities !== null ? $this->sanitizeEntities($entities, $text) : [];
+            $clean = $entities !== null ? $this->sanitizer->sanitizeEntities($entities, $text) : [];
             $changes['entities'] = $clean === [] ? null : $clean;
             if (($row['content_type'] ?? 'text') === 'rich_message') {
                 $changes['content_type'] = 'text';
@@ -351,7 +243,7 @@ class MessageController extends ClientApiController
                 }
                 $changes['caption'] = $caption;
                 $entities = $this->jsonArrayInput($request, 'caption_entities');
-                $clean = $entities !== null ? $this->sanitizeEntities($entities, $caption) : [];
+                $clean = $entities !== null ? $this->sanitizer->sanitizeEntities($entities, $caption) : [];
                 $changes['caption_entities'] = $clean === [] ? null : $clean;
             }
             if ($request->has('show_caption_above_media')) {
@@ -364,7 +256,7 @@ class MessageController extends ClientApiController
         if ($request->has('reply_markup')) {
             $replyMarkup = $this->jsonArrayInput($request, 'reply_markup');
             $changes['reply_markup'] = $replyMarkup !== null && $replyMarkup !== []
-                ? $this->sanitizeReplyMarkup($replyMarkup)
+                ? $this->sanitizer->sanitizeReplyMarkup($replyMarkup)
                 : null;
         }
 
@@ -461,171 +353,4 @@ class MessageController extends ClientApiController
         return $this->ok($out);
     }
 
-    private const ENTITY_TYPES = [
-        'mention', 'hashtag', 'cashtag', 'bot_command', 'url', 'email', 'phone_number',
-        'bold', 'italic', 'underline', 'strikethrough', 'spoiler', 'blockquote',
-        'expandable_blockquote', 'pre', 'text_link', 'text_mention', 'custom_emoji', 'date_time',
-    ];
-
-    /**
-     * Validate client-supplied MessageEntity[] before storing it: known types only,
-     * non-empty ranges inside the text, and whitelisted per-type fields.
-     */
-    private function sanitizeEntities(array $entities, string $text): array
-    {
-        if (count($entities) > 100) {
-            throw TelegramApiException::badRequest('too many entities');
-        }
-        $textLength = intdiv(strlen((string) mb_convert_encoding($text, 'UTF-16LE', 'UTF-8')), 2);
-        $out = [];
-        foreach (array_values($entities) as $entity) {
-            if (!is_array($entity)) {
-                throw TelegramApiException::badRequest("can't parse entities: object expected");
-            }
-            $type = $entity['type'] ?? null;
-            if (!is_string($type) || !in_array($type, self::ENTITY_TYPES, true)) {
-                throw TelegramApiException::badRequest("can't parse entities: invalid entity type");
-            }
-            $offset = $entity['offset'] ?? null;
-            $length = $entity['length'] ?? null;
-            if (!is_int($offset) && !(is_string($offset) && preg_match('/^\d+$/', $offset) === 1)) {
-                throw TelegramApiException::badRequest("can't parse entities: invalid offset");
-            }
-            if (!is_int($length) && !(is_string($length) && preg_match('/^\d+$/', $length) === 1)) {
-                throw TelegramApiException::badRequest("can't parse entities: invalid length");
-            }
-            $offset = (int) $offset;
-            $length = (int) $length;
-            if ($offset < 0 || $length <= 0 || $offset + $length > $textLength) {
-                throw TelegramApiException::badRequest("can't parse entities: entity out of range");
-            }
-            $clean = ['type' => $type, 'offset' => $offset, 'length' => $length];
-            if (in_array($type, ['pre', 'code'], true) && isset($entity['language']) && is_string($entity['language'])) {
-                $clean['language'] = $entity['language'];
-            }
-            if ($type === 'text_link') {
-                $url = $entity['url'] ?? null;
-                if (!is_string($url) || preg_match('#^https?://#i', $url) !== 1) {
-                    throw TelegramApiException::badRequest("can't parse entities: text_link requires a valid url");
-                }
-                $clean['url'] = $url;
-            } elseif ($type === 'text_mention') {
-                $user = $entity['user'] ?? null;
-                if (!is_array($user) || empty($user['id']) || !is_numeric($user['id'])) {
-                    throw TelegramApiException::badRequest("can't parse entities: text_mention requires a user");
-                }
-                $clean['user'] = [
-                    'id' => (int) $user['id'],
-                    'is_bot' => !empty($user['is_bot']),
-                    'first_name' => (string) ($user['first_name'] ?? 'User'),
-                ];
-            } elseif ($type === 'custom_emoji') {
-                $emojiId = $entity['custom_emoji_id'] ?? null;
-                if (!is_string($emojiId) && !is_int($emojiId)) {
-                    throw TelegramApiException::badRequest("can't parse entities: custom_emoji requires custom_emoji_id");
-                }
-                $clean['custom_emoji_id'] = (string) $emojiId;
-            } elseif ($type === 'date_time') {
-                $clean['unix_time'] = (int) ($entity['unix_time'] ?? 0);
-                if (isset($entity['date_time_format']) && is_string($entity['date_time_format'])) {
-                    $clean['date_time_format'] = $entity['date_time_format'];
-                }
-            }
-            $out[] = $clean;
-        }
-        return $out;
-    }
-
-    /** Validate client-supplied ReplyMarkup before storing it (known shapes and fields only). */
-    private function sanitizeReplyMarkup(array $markup): array
-    {
-        if ($markup === []) {
-            return [];
-        }
-        if (isset($markup['inline_keyboard'])) {
-            $rows = $markup['inline_keyboard'];
-            if (!is_array($rows) || count($rows) > 100) {
-                throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid inline_keyboard");
-            }
-            $cleanRows = [];
-            foreach ($rows as $row) {
-                if (!is_array($row)) {
-                    throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid row");
-                }
-                $cleanRow = [];
-                foreach ($row as $button) {
-                    if (!is_array($button) || !isset($button['text']) || !is_string($button['text'])
-                        || mb_strlen($button['text']) === 0 || mb_strlen($button['text']) > 64) {
-                        throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid button");
-                    }
-                    $clean = ['text' => $button['text']];
-                    if (isset($button['url'])) {
-                        if (!is_string($button['url']) || preg_match('#^https?://#i', $button['url']) !== 1) {
-                            throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid button url");
-                        }
-                        $clean['url'] = $button['url'];
-                    }
-                    if (isset($button['callback_data'])) {
-                        if (!is_string($button['callback_data']) || strlen($button['callback_data']) > 64) {
-                            throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid callback_data");
-                        }
-                        $clean['callback_data'] = $button['callback_data'];
-                    }
-                    foreach (['web_app', 'login_url', 'switch_inline_query', 'switch_inline_query_current_chat', 'switch_inline_query_chosen_chat', 'copy_text'] as $field) {
-                        if (array_key_exists($field, $button)) {
-                            $clean[$field] = $button[$field];
-                        }
-                    }
-                    $cleanRow[] = $clean;
-                }
-                $cleanRows[] = $cleanRow;
-            }
-            return ['inline_keyboard' => $cleanRows];
-        }
-        if (isset($markup['keyboard'])) {
-            $rows = $markup['keyboard'];
-            if (!is_array($rows) || count($rows) > 100) {
-                throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid keyboard");
-            }
-            $cleanRows = [];
-            foreach ($rows as $row) {
-                if (!is_array($row)) {
-                    throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid row");
-                }
-                $cleanRow = [];
-                foreach ($row as $key) {
-                    if (is_string($key) && $key !== '' && mb_strlen($key) <= 64) {
-                        $cleanRow[] = $key;
-                    } elseif (is_array($key) && isset($key['text']) && is_string($key['text']) && $key['text'] !== '' && mb_strlen($key['text']) <= 64) {
-                        $cleanRow[] = $key;
-                    } else {
-                        throw TelegramApiException::badRequest("can't parse reply keyboard markup: invalid button");
-                    }
-                }
-                $cleanRows[] = $cleanRow;
-            }
-            $out = ['keyboard' => $cleanRows];
-            foreach (['is_persistent', 'resize_keyboard', 'one_time_keyboard', 'selective', 'input_field_placeholder'] as $field) {
-                if (array_key_exists($field, $markup)) {
-                    $out[$field] = $markup[$field];
-                }
-            }
-            return $out;
-        }
-        foreach (['force_reply', 'remove_keyboard'] as $type) {
-            if (isset($markup[$type])) {
-                $out = [$type => (bool) $markup[$type]];
-                foreach (['input_field_placeholder', 'selective'] as $field) {
-                    if ($type === 'force_reply' && array_key_exists($field, $markup)) {
-                        $out[$field] = $markup[$field];
-                    }
-                }
-                if ($type === 'remove_keyboard' && array_key_exists('selective', $markup)) {
-                    $out['selective'] = (bool) $markup['selective'];
-                }
-                return $out;
-            }
-        }
-        throw TelegramApiException::badRequest("can't parse reply keyboard markup JSON object");
-    }
 }

@@ -6,6 +6,7 @@ namespace App\Controllers\BotApi;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\ChatPermissionService;
 
 /**
  * Bot settings controller — getMe, profile texts (per language),
@@ -16,17 +17,6 @@ class BotSettingsController extends BotApiController
     private const SCOPE_TYPES = [
         'default', 'all_private_chats', 'all_group_chats', 'all_chat_administrators',
         'chat', 'chat_administrators', 'chat_member',
-    ];
-
-    private const RIGHTS_REQUIRED = [
-        'is_anonymous', 'can_manage_chat', 'can_delete_messages', 'can_manage_video_chats',
-        'can_restrict_members', 'can_promote_members', 'can_change_info', 'can_invite_users',
-        'can_post_stories', 'can_edit_stories', 'can_delete_stories', 'can_send_welcome_messages',
-    ];
-
-    private const RIGHTS_OPTIONAL = [
-        'can_post_messages', 'can_edit_messages', 'can_pin_messages', 'can_manage_topics',
-        'can_manage_direct_messages', 'can_manage_tags',
     ];
 
     private const SETTINGS_BOOL_FIELDS = [
@@ -408,10 +398,10 @@ class BotSettingsController extends BotApiController
     private function normalizeRights(array $rights): array
     {
         $out = [];
-        foreach (self::RIGHTS_REQUIRED as $flag) {
+        foreach (ChatPermissionService::DEFAULT_RIGHTS_REQUIRED as $flag) {
             $out[$flag] = !empty($rights[$flag]);
         }
-        foreach (self::RIGHTS_OPTIONAL as $flag) {
+        foreach (ChatPermissionService::DEFAULT_RIGHTS_OPTIONAL as $flag) {
             if (!empty($rights[$flag])) {
                 $out[$flag] = true;
             }

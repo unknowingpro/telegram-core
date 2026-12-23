@@ -5,6 +5,7 @@ namespace App\Services\BotApi;
 
 use App\Core\Database;
 use App\Core\TelegramApiException;
+use App\Services\ChatPermissionService;
 
 /**
  * Chat lookup and authorization policy shared by all Bot API controllers.
@@ -276,58 +277,16 @@ class ChatAccessService
 
     public static function defaultAdminRights(): array
     {
-        return [
-            'is_anonymous' => false,
-            'can_manage_chat' => true,
-            'can_delete_messages' => true,
-            'can_manage_video_chats' => true,
-            'can_restrict_members' => true,
-            'can_promote_members' => true,
-            'can_change_info' => true,
-            'can_invite_users' => true,
-            'can_post_stories' => true,
-            'can_edit_stories' => true,
-            'can_delete_stories' => true,
-            'can_post_messages' => true,
-            'can_edit_messages' => true,
-            'can_pin_messages' => true,
-            'can_manage_topics' => true,
-            'can_manage_direct_messages' => true,
-            'can_manage_tags' => true,
-            'can_send_welcome_messages' => true,
-        ];
+        return ChatPermissionService::defaultAdminRights();
     }
 
     public static function defaultAcceptedGiftTypes(): array
     {
-        return [
-            'unlimited_gifts' => true,
-            'limited_gifts' => true,
-            'unique_gifts' => true,
-            'premium_subscription' => true,
-            'gifts_from_channels' => true,
-        ];
+        return ChatPermissionService::defaultAcceptedGiftTypes();
     }
 
     public static function defaultPermissions(): array
     {
-        return [
-            'can_send_messages' => true,
-            'can_send_audios' => true,
-            'can_send_documents' => true,
-            'can_send_photos' => true,
-            'can_send_videos' => true,
-            'can_send_video_notes' => true,
-            'can_send_voice_notes' => true,
-            'can_send_polls' => true,
-            'can_send_other_messages' => true,
-            'can_add_web_page_previews' => true,
-            'can_react_to_messages' => true,
-            'can_edit_tag' => true,
-            'can_change_info' => true,
-            'can_invite_users' => true,
-            'can_pin_messages' => true,
-            'can_manage_topics' => true,
-        ];
+        return ChatPermissionService::defaultPermissions();
     }
 }

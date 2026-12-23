@@ -7,6 +7,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
 use App\Services\BotApi\ChatAccessService;
+use App\Services\ChatPermissionService;
 
 /**
  * Chat management methods (Bot API 10.5).
@@ -14,13 +15,13 @@ use App\Services\BotApi\ChatAccessService;
  */
 class ChatController extends BotApiController
 {
-    private const ADMIN_PERMISSION_FLAGS = [
-        'can_manage_chat', 'can_delete_messages', 'can_manage_video_chats', 'can_restrict_members',
-        'can_promote_members', 'can_change_info', 'can_invite_users', 'can_post_stories',
-        'can_edit_stories', 'can_delete_stories', 'can_post_messages', 'can_edit_messages',
-        'can_pin_messages', 'can_manage_topics', 'can_manage_direct_messages', 'can_manage_tags',
-        'can_send_welcome_messages',
-    ];
+    private ChatPermissionService $permissions;
+
+    public function __construct()
+    {
+        parent::__construct();
+        $this->permissions = new ChatPermissionService($this->db);
+    }
 
     // ==================== GETTERS ====================
 
@@ -174,9 +175,7 @@ class ChatController extends BotApiController
         foreach ($permissions as $flag => $value) {
             $row[$flag] = $value ? 1 : 0;
         }
-        $row['can_send_media'] = ($permissions['can_send_audios'] || $permissions['can_send_documents'] || $permissions['can_send_photos'] || $permissions['can_send_videos']) ? 1 : 0;
-        $row['can_send_other'] = ($permissions['can_send_other_messages'] || $permissions['can_add_web_page_previews']) ? 1 : 0;
-        $row['can_add_members'] = $permissions['can_invite_users'] ? 1 : 0;
+        $row = array_merge($row, $this->permissions->legacyPermissionColumns($permissions));
         $this->db->table('chat_permissions')->upsert($row);
 
         return $this->ok(true);
@@ -642,7 +641,7 @@ class ChatController extends BotApiController
         }
 
         $rights = [];
-        foreach (self::ADMIN_PERMISSION_FLAGS as $flag) {
+        foreach (ChatPermissionService::ADMIN_PERMISSION_FLAGS as $flag) {
             $rights[$flag] = $this->boolParam($request, $flag, false);
         }
         $isAnonymous = $this->boolParam($request, 'is_anonymous', false);
@@ -859,13 +858,13 @@ class ChatController extends BotApiController
             throw TelegramApiException::badRequest("can't parse permissions");
         }
         $out = [];
-        foreach (array_keys(ChatAccessService::defaultPermissions()) as $flag) {
+        foreach (array_keys(ChatPermissionService::defaultPermissions()) as $flag) {
             $value = $raw[$flag] ?? false;
             $out[$flag] = is_bool($value) ? $value : filter_var($value, FILTER_VALIDATE_BOOLEAN);
         }
         if (!$independent) {
             if ($out['can_send_other_messages'] || $out['can_add_web_page_previews']) {
-                foreach (['can_send_messages', 'can_send_audios', 'can_send_documents', 'can_send_photos', 'can_send_videos', 'can_send_video_notes', 'can_send_voice_notes'] as $flag) {
+                foreach (ChatPermissionService::SUB_SEND_FLAGS as $flag) {
                     $out[$flag] = true;
                 }
             }

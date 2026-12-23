@@ -190,6 +190,57 @@ class ClientMediaService
         return $media;
     }
 
+    /**
+     * Detect a media message request and return its media type, or null for a text message.
+     * Media is requested by a "type" (or "media_type") param, an uploaded file field, or file_id.
+     */
+    public function requestedType(Request $request): ?string
+    {
+        $raw = $request->input('type');
+        if ($raw === null || $raw === '') {
+            $raw = $request->input('media_type');
+        }
+        if ($raw !== null && $raw !== '' && !is_string($raw)) {
+            throw TelegramApiException::badRequest('invalid media type');
+        }
+        $type = is_string($raw) ? strtolower(trim($raw)) : '';
+        $fileIdIn = $request->input('file_id');
+        $mediaIn = $request->input('media');
+
+        $hasMedia = ($raw !== null && $raw !== '')
+            || $this->hasUploadedFile($request, 'file')
+            || ($fileIdIn !== null && $fileIdIn !== '')
+            || ($mediaIn !== null && $mediaIn !== '');
+        if (!$hasMedia) {
+            foreach (self::MEDIA_TYPES as $candidate) {
+                if ($this->hasUploadedFile($request, $candidate)) {
+                    $hasMedia = true;
+                    if ($type === '') {
+                        $type = $candidate;
+                    }
+                    break;
+                }
+            }
+        }
+        if (!$hasMedia) {
+            return null;
+        }
+        if ($type === '') {
+            throw TelegramApiException::badRequest('type is required for media messages');
+        }
+        if (!in_array($type, self::MEDIA_TYPES, true)) {
+            throw TelegramApiException::badRequest('invalid media type');
+        }
+        return $type;
+    }
+
+    /** True when the request carries an actual upload in $field (not an empty file input). */
+    private function hasUploadedFile(Request $request, string $field): bool
+    {
+        $file = $request->file($field);
+        return $file !== null && (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE;
+    }
+
     /** Uploaded file entry for the "file" field or the type-named field, or null. */
     private function uploadedFile(Request $request, string $type): ?array
     {
