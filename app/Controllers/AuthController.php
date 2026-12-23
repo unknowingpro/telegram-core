@@ -9,6 +9,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
 use App\Services\AuthService;
+use App\Services\RateLimiter;
 use App\Services\BotApi\TelegramSerializer;
 
 /**
@@ -104,25 +105,7 @@ class AuthController extends BaseController
     /** Count a hit on a named bucket; returns retry_after seconds when over limit, null otherwise. */
     private function throttle(string $bucket, int $limit, int $window): ?int
     {
-        try {
-            $db = Database::getInstance();
-            $now = time();
-            // Fixed window: reset only after $window seconds, otherwise increment within the window.
-            $db->raw(
-                'INSERT INTO rate_limits (bucket, hits, window_start) VALUES (?, 1, ?)
-                 ON DUPLICATE KEY UPDATE
-                    hits = IF(window_start <= ? - ?, 1, hits + 1),
-                    window_start = IF(window_start <= ? - ?, ?, window_start)',
-                [$bucket, $now, $now, $window, $now, $window, $now]
-            );
-            $row = $db->rawFetch('SELECT hits, window_start FROM rate_limits WHERE bucket = ?', [$bucket]);
-        } catch (\Throwable) {
-            return null; // never take auth down because the limiter storage failed
-        }
-        if ($row && (int) $row['hits'] > $limit) {
-            return max(1, $window - ($now - (int) $row['window_start']));
-        }
-        return null;
+        return RateLimiter::hit($bucket, $limit, $window);
     }
 
     private function clearBucket(string $bucket): void

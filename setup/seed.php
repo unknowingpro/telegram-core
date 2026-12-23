@@ -19,7 +19,6 @@ require BASE_PATH . '/vendor/autoload.php';
 require BASE_PATH . '/config/env.php';
 
 use App\Core\Database;
-use App\Models\ChatModel;
 
 $db = Database::getInstance(require BASE_PATH . '/config/database.php');
 

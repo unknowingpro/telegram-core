@@ -3,9 +3,9 @@ declare(strict_types=1);
 
 namespace App\Middleware;
 
-use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
+use App\Services\RateLimiter;
 
 /**
  * Token-bucket style rate limiter backed by the MySQL rate_limits table.
@@ -107,26 +107,6 @@ class RateLimitMiddleware
      */
     private function hit(string $bucket, int $limit, int $window): ?int
     {
-        $now = time();
-        try {
-            $db = Database::getInstance();
-            // Fixed window: reset only after $window seconds, otherwise increment within the window.
-            $db->raw(
-                'INSERT INTO rate_limits (bucket, hits, window_start) VALUES (?, 1, ?)
-                 ON DUPLICATE KEY UPDATE
-                    hits = IF(window_start <= ? - ?, 1, hits + 1),
-                    window_start = IF(window_start <= ? - ?, ?, window_start)',
-                [$bucket, $now, $now, $window, $now, $window, $now]
-            );
-            $row = $db->rawFetch('SELECT hits, window_start FROM rate_limits WHERE bucket = ?', [$bucket]);
-        } catch (\Throwable) {
-            return null; // Never take the API down because the limiter storage failed.
-        }
-
-        if ($row && (int) $row['hits'] > $limit) {
-            $elapsed = $now - (int) $row['window_start'];
-            return max(1, $window - $elapsed);
-        }
-        return null;
+        return RateLimiter::hit($bucket, $limit, $window);
     }
 }
