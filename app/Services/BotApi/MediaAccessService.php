@@ -6,9 +6,12 @@ namespace App\Services\BotApi;
 use App\Core\Database;
 
 /**
- * File access policy shared by getFile, /file/bot<token>/<path> and /file/{file_id}.
+ * File access policy shared by getFile, /file/bot<token>/<path>, /file/{file_id}
+ * and the client API media endpoints.
  * A bot may read a file it uploaded, a file uploaded by a user it shares a chat with,
- * or a file referenced in messages of a chat where the bot is an active member.
+ * or a file referenced in a message of a chat where the bot is an active member.
+ * A user may read a file they uploaded, a file uploaded by a bot they share a chat with,
+ * or a file referenced in a message of a chat where the user is an active member.
  */
 class MediaAccessService
 {
@@ -41,18 +44,7 @@ class MediaAccessService
                 return true;
             }
         }
-        // Referenced in a message inside a chat where the bot is a member.
-        $referenced = $this->db->rawFetch(
-            "SELECT 1 AS ok
-             FROM messages m
-             JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
-             WHERE m.deleted_at IS NULL
-               AND cm.status IN ('creator','administrator','member','restricted')
-               AND (m.content_data LIKE ? OR m.caption LIKE ? OR m.extra LIKE ?)
-             LIMIT 1",
-            [$botUserId, '%' . $media['file_id'] . '%', '%' . $media['file_id'] . '%', '%' . $media['file_id'] . '%']
-        );
-        return $referenced !== null;
+        return $this->isFileReferenced((string) ($media['file_id'] ?? ''), $botUserId);
     }
 
     public function canUserAccessMedia(array $media, int $userId): bool
@@ -75,16 +67,50 @@ class MediaAccessService
                 return true;
             }
         }
-        $referenced = $this->db->rawFetch(
-            "SELECT 1 AS ok
+        return $this->isFileReferenced((string) ($media['file_id'] ?? ''), $userId);
+    }
+
+    /**
+     * True when the file is attached as media in a non-deleted message of a chat
+     * where the accessor is an active member. Only structured media payloads are
+     * matched (exact file_id in content_data), never user-writable text/captions.
+     */
+    private function isFileReferenced(string $fileId, int $accessorUserId): bool
+    {
+        if ($fileId === '') {
+            return false;
+        }
+        $needle = addcslashes($fileId, '\\%_');
+        $rows = $this->db->rawFetchAll(
+            "SELECT m.content_data
              FROM messages m
              JOIN chat_members cm ON cm.chat_id = m.chat_id AND cm.user_id = ?
              WHERE m.deleted_at IS NULL
                AND cm.status IN ('creator','administrator','member','restricted')
-               AND (m.content_data LIKE ? OR m.caption LIKE ? OR m.extra LIKE ?)
-             LIMIT 1",
-            [$userId, '%' . $media['file_id'] . '%', '%' . $media['file_id'] . '%', '%' . $media['file_id'] . '%']
+               AND m.content_data IS NOT NULL
+               AND m.content_data LIKE ?",
+            [$accessorUserId, '%' . $needle . '%']
         );
-        return $referenced !== null;
+        foreach ($rows as $row) {
+            $data = json_decode((string) ($row['content_data'] ?? ''), true);
+            if (is_array($data) && $this->containsFileId($data, $fileId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Recursively look for an exact "file_id" value inside a decoded content_data payload. */
+    private function containsFileId(array $node, string $fileId): bool
+    {
+        foreach ($node as $key => $value) {
+            if ($key === 'file_id' && is_string($value) && $value === $fileId) {
+                return true;
+            }
+            if (is_array($value) && $this->containsFileId($value, $fileId)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
