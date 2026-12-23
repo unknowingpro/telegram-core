@@ -141,8 +141,13 @@ class MessageController extends ClientApiController
             $raw = $request->input('media_type');
         }
         $type = is_string($raw) ? strtolower(trim($raw)) : '';
+        $fileIdIn = $request->input('file_id');
+        $mediaIn = $request->input('media');
 
-        $hasMedia = $type !== '' || $request->file('file') !== null || $request->has('file_id') || $request->has('media');
+        $hasMedia = $type !== ''
+            || $request->file('file') !== null
+            || ($fileIdIn !== null && $fileIdIn !== '')
+            || ($mediaIn !== null && $mediaIn !== '');
         if (!$hasMedia) {
             foreach (ClientMediaService::MEDIA_TYPES as $candidate) {
                 if ($request->file($candidate) !== null) {
@@ -186,16 +191,19 @@ class MessageController extends ClientApiController
             throw TelegramApiException::badRequest('caption_entities require a caption');
         }
 
+        // Validate message metadata before resolving the media so a rejected send never stores an upload.
+        $replyId = $this->resolveReplyTo($request, $chatId);
+        $replyMarkup = $this->jsonArrayInput($request, 'reply_markup');
+        $sanitizedMarkup = $replyMarkup !== null ? $this->sanitizeReplyMarkup($replyMarkup) : null;
+
         $media = $this->media->resolveForMessage($request, $uid, $type);
         $payload = $this->media->buildMessagePayload($type, $request, $uid, (string) $media['file_id'], $captionEntities);
 
-        $replyId = $this->resolveReplyTo($request, $chatId);
         if ($replyId !== null) {
             $payload['reply_to_message_id'] = $replyId;
         }
-        $replyMarkup = $this->jsonArrayInput($request, 'reply_markup');
-        if ($replyMarkup !== null) {
-            $payload['reply_markup'] = $this->sanitizeReplyMarkup($replyMarkup);
+        if ($sanitizedMarkup !== null) {
+            $payload['reply_markup'] = $sanitizedMarkup;
         }
         if ($request->has('protect_content') && $request->bool('protect_content', false)) {
             $payload['has_protected_content'] = true;
@@ -302,11 +310,10 @@ class MessageController extends ClientApiController
             }
             $changes['text'] = $text;
 
+            // Replace entities on every text edit (omitted entities clear previous formatting, like editMessageText).
             $entities = $this->jsonArrayInput($request, 'entities');
-            if ($entities !== null) {
-                $clean = $this->sanitizeEntities($entities, $text);
-                $changes['entities'] = $clean === [] ? null : $clean;
-            }
+            $clean = $entities !== null ? $this->sanitizeEntities($entities, $text) : [];
+            $changes['entities'] = $clean === [] ? null : $clean;
             if (($row['content_type'] ?? 'text') === 'rich_message') {
                 $changes['content_type'] = 'text';
                 $changes['content_data'] = null;

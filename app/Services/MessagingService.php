@@ -43,11 +43,6 @@ class MessagingService
         return $this->db;
     }
 
-    public function mutations(): MessageMutationService
-    {
-        return $this->mutations;
-    }
-
     // ------------------------------------------------------------------
     // Small parameter helpers
     // ------------------------------------------------------------------

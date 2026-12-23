@@ -48,7 +48,18 @@ class FileService
      * @param string|null $fileIdPrefix optional prefix for the generated file_id
      * @param int|null $ownerBotId bot that owns the file (for access checks)
      */
-    public function storeUpload(array $file, int|string $userId, ?string $fileIdPrefix = null, ?int $ownerBotId = null): array
+    /**
+     * Validate an uploaded file entry without storing it and return its detected MIME type.
+     */
+    public function inspectUpload(array $file): string
+    {
+        $tmpName = $this->validateUploadEntry($file);
+        [$mimeType] = $this->inspectFile($tmpName);
+        return $mimeType;
+    }
+
+    /** Validate error code, temp file and size limits; returns the temp file path. */
+    private function validateUploadEntry(array $file): string
     {
         $error = $file['error'] ?? UPLOAD_ERR_NO_FILE;
         if ($error !== UPLOAD_ERR_OK) {
@@ -71,7 +82,13 @@ class FileService
         if ($size > $this->maxBytes) {
             throw TelegramApiException::badRequest('file is too big');
         }
+        return $tmpName;
+    }
 
+    public function storeUpload(array $file, int|string $userId, ?string $fileIdPrefix = null, ?int $ownerBotId = null): array
+    {
+        $tmpName = $this->validateUploadEntry($file);
+        $size = (int) filesize($tmpName);
         $originalName = (string) ($file['name'] ?? 'file');
         [$mimeType, $width, $height] = $this->inspectFile($tmpName);
         $ext = $this->safeExtension($originalName, $mimeType);

@@ -39,12 +39,12 @@ class MessageMutationService
     // Content-type rules
     // ------------------------------------------------------------------
 
-    public function isTextEditable(array $message): bool
+    private function isTextEditable(array $message): bool
     {
         return in_array((string) ($message['content_type'] ?? 'text'), self::TEXT_CONTENT_TYPES, true);
     }
 
-    public function isCaptionEditable(array $message): bool
+    private function isCaptionEditable(array $message): bool
     {
         return in_array((string) ($message['content_type'] ?? 'text'), self::CAPTION_CONTENT_TYPES, true);
     }

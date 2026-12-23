@@ -62,17 +62,18 @@ class ClientMediaService
             throw TelegramApiException::badRequest('file is required');
         }
 
+        $mime = $this->files->inspectUpload($file);
         if ($type === '') {
-            $mime = $this->detectMime($file);
             $type = match (true) {
-                str_starts_with($mime, 'image/') => 'photo',
+                str_starts_with($mime, 'image/') && $mime !== 'image/svg+xml' => 'photo',
                 str_starts_with($mime, 'video/') => 'video',
                 str_starts_with($mime, 'audio/') => 'audio',
                 default => 'document',
             };
         }
-
-        $this->assertMimeCompatible($type, $file);
+        if (!$this->isMimeCompatible($type, $mime)) {
+            throw TelegramApiException::badRequest('wrong file type for ' . $type);
+        }
         $this->assertUploadQuota($userId, $file);
         $stored = $this->files->storeUpload($file, $userId, self::PREFIXES[$type]);
         $media = $this->files->findByFileId((string) $stored['file_id']);
@@ -106,7 +107,10 @@ class ClientMediaService
 
         $file = $this->uploadedFile($request, $type);
         if ($file !== null) {
-            $this->assertMimeCompatible($type, $file);
+            $mime = $this->files->inspectUpload($file);
+            if (!$this->isMimeCompatible($type, $mime)) {
+                throw TelegramApiException::badRequest('wrong file type for ' . $type);
+            }
             $this->assertUploadQuota($userId, $file);
             $stored = $this->files->storeUpload($file, $userId, self::PREFIXES[$type]);
             $media = $this->files->findByFileId((string) $stored['file_id']);
@@ -200,34 +204,6 @@ class ClientMediaService
         return null;
     }
 
-    private function assertMimeCompatible(string $type, array $file): void
-    {
-        $this->validateUpload($file);
-        if (!$this->isMimeCompatible($type, $this->detectMime($file))) {
-            throw TelegramApiException::badRequest('wrong file type for ' . $type);
-        }
-    }
-
-    private function validateUpload(array $file): void
-    {
-        $error = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
-        if ($error !== UPLOAD_ERR_OK) {
-            $message = match ($error) {
-                UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => 'file is too big',
-                UPLOAD_ERR_NO_FILE => 'file is empty',
-                default => 'failed to upload file',
-            };
-            throw TelegramApiException::badRequest($message);
-        }
-        $tmp = $file['tmp_name'] ?? null;
-        if (!is_string($tmp) || $tmp === '' || !is_file($tmp)) {
-            throw TelegramApiException::badRequest('failed to upload file');
-        }
-        if ((int) filesize($tmp) <= 0) {
-            throw TelegramApiException::badRequest('file is empty');
-        }
-    }
-
     /**
      * Per-user rolling 24h upload quota (CLIENT_UPLOAD_DAILY_BYTES, default 200 MiB; 0 disables).
      */
@@ -258,21 +234,5 @@ class ClientMediaService
             'audio', 'voice' => str_starts_with($mime, 'audio/'),
             default => true,
         };
-    }
-
-    private function detectMime(array $file): string
-    {
-        $tmp = $file['tmp_name'] ?? null;
-        if (is_string($tmp) && $tmp !== '' && is_file($tmp) && function_exists('finfo_open')) {
-            $finfo = finfo_open(FILEINFO_MIME_TYPE);
-            if ($finfo !== false) {
-                $detected = finfo_file($finfo, $tmp);
-                finfo_close($finfo);
-                if (is_string($detected) && $detected !== '') {
-                    return strtolower($detected);
-                }
-            }
-        }
-        return strtolower((string) ($file['type'] ?? 'application/octet-stream'));
     }
 }
