@@ -7,6 +7,7 @@ use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\BotApi\OwnedGiftsService;
 
 /**
  * Telegram Stars / gifts controller (Bot API 10.5).
@@ -138,7 +139,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok($this->ser->ownedGifts($request, $rows));
+        return $this->ok((new OwnedGiftsService($this->db))->build($request, $rows, $this->ser));
     }
 
     /** getUserGifts — gifts owned by a user. */
@@ -154,7 +155,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok($this->ser->ownedGifts($request, $rows));
+        return $this->ok((new OwnedGiftsService($this->db))->build($request, $rows, $this->ser));
     }
 
     /** convertGiftToStars — convert a regular business gift into Stars on the business balance. */

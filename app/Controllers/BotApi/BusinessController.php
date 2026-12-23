@@ -7,6 +7,7 @@ use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\BotApi\OwnedGiftsService;
 
 /**
  * Business controller — manage business accounts connected to the calling bot.
@@ -379,7 +380,7 @@ class BusinessController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok($this->ser->ownedGifts($request, $rows));
+        return $this->ok((new OwnedGiftsService($this->db))->build($request, $rows, $this->ser));
     }
 
     // ------------------------------------------------------------------
