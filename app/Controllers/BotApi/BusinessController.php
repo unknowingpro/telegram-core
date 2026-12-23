@@ -379,7 +379,7 @@ class BusinessController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok(StarsController::ownedGiftsResponse($request, $rows, $this->db, $this->ser, 'business'));
+        return $this->ok($this->ser->ownedGifts($request, $rows));
     }
 
     // ------------------------------------------------------------------

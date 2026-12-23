@@ -7,7 +7,6 @@ use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
-use App\Services\BotApi\TelegramSerializer;
 
 /**
  * Telegram Stars / gifts controller (Bot API 10.5).
@@ -119,7 +118,7 @@ class StarsController extends BotApiController
     public function getAvailableGifts(Request $request, string $token = ''): Response
     {
         $rows = $this->db->table('gifts')->orderBy('id', 'ASC')->get();
-        return $this->ok(['gifts' => array_map([self::class, 'giftObject'], $rows)]);
+        return $this->ok(['gifts' => array_map([$this->ser, 'gift'], $rows)]);
     }
 
     /** getChatGifts — gifts owned by a chat (channel/supergroup) or its peer user. */
@@ -139,7 +138,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok(self::ownedGiftsResponse($request, $rows, $this->db, $this->ser, 'chat'));
+        return $this->ok($this->ser->ownedGifts($request, $rows));
     }
 
     /** getUserGifts — gifts owned by a user. */
@@ -155,7 +154,7 @@ class StarsController extends BotApiController
             ->orderBy('id', 'DESC')
             ->get();
 
-        return $this->ok(self::ownedGiftsResponse($request, $rows, $this->db, $this->ser, 'user'));
+        return $this->ok($this->ser->ownedGifts($request, $rows));
     }
 
     /** convertGiftToStars — convert a regular business gift into Stars on the business balance. */
@@ -276,7 +275,7 @@ class StarsController extends BotApiController
             'colors' => null,
             'publisher_chat_id' => null,
         ];
-        $uniqueObject = self::uniqueGiftObject($uniqueRow, $this->ser);
+        $uniqueObject = $this->ser->uniqueGift($uniqueRow);
 
         $this->db->transaction(function (Database $db) use ($biz, $gift, $cost, $uniqueObject, $keepDetails, $ownedGiftId): void {
             if ($cost > 0) {
@@ -399,7 +398,7 @@ class StarsController extends BotApiController
         if (!$row) {
             throw TelegramApiException::badRequest('unique gift not found');
         }
-        return $this->ok(self::uniqueGiftObject($row, $this->ser));
+        return $this->ok($this->ser->uniqueGift($row));
     }
 
     // ------------------------------------------------------------------
@@ -443,318 +442,5 @@ class StarsController extends BotApiController
     private function giftRow(string $giftId): ?array
     {
         return $this->db->table('gifts')->where('gift_id', $giftId)->first();
-    }
-
-    // ------------------------------------------------------------------
-    // Static serializers (also used by BusinessController)
-    // ------------------------------------------------------------------
-
-    /**
-     * Build OwnedGifts {total_count, gifts, next_offset?} applying all spec filters.
-     *
-     * @param array<int, array<string, mixed>> $rows user_gifts rows
-     * @return array<string, mixed>
-     */
-    public static function ownedGiftsResponse(Request $request, array $rows, Database $db, TelegramSerializer $ser, string $context = 'user'): array
-    {
-        $flag = static function (Request $r, string $key): bool {
-            $value = $r->input($key, false);
-            if (is_bool($value)) {
-                return $value;
-            }
-            if (is_string($value)) {
-                return filter_var($value, FILTER_VALIDATE_BOOLEAN);
-            }
-            return (bool) $value;
-        };
-
-        $excludeUnsaved = $flag($request, 'exclude_unsaved');
-        $excludeSaved = $flag($request, 'exclude_saved');
-        $excludeUnlimited = $flag($request, 'exclude_unlimited');
-        $excludeLimitedUpgradable = $flag($request, 'exclude_limited_upgradable');
-        $excludeLimitedNonUpgradable = $flag($request, 'exclude_limited_non_upgradable');
-        $excludeUnique = $flag($request, 'exclude_unique');
-        $excludeFromBlockchain = $flag($request, 'exclude_from_blockchain');
-        $sortByPrice = $flag($request, 'sort_by_price');
-
-        $metaCache = [];
-        $filtered = [];
-        foreach ($rows as $row) {
-            if ((int) ($row['is_converted'] ?? 0) === 1) {
-                continue;
-            }
-            $giftId = (string) ($row['gift_id'] ?? '');
-            if (!array_key_exists($giftId, $metaCache)) {
-                $metaCache[$giftId] = $db->table('gifts')->where('gift_id', $giftId)->first();
-            }
-            $meta = $metaCache[$giftId];
-            $isUnique = ($row['gift_type'] ?? 'regular') === 'unique' || !empty($row['unique_gift']);
-
-            if ($excludeUnique && $isUnique) {
-                continue;
-            }
-            $isSaved = (int) ($row['is_saved'] ?? 0) === 1;
-            if ($excludeUnsaved && !$isSaved) {
-                continue;
-            }
-            if ($excludeSaved && $isSaved) {
-                continue;
-            }
-
-            if (!$isUnique) {
-                $isUnlimited = $meta === null || $meta['total_count'] === null;
-                $isUpgradable = $meta !== null && $meta['upgrade_star_count'] !== null;
-                if ($excludeUnlimited && $isUnlimited) {
-                    continue;
-                }
-                if ($excludeLimitedUpgradable && !$isUnlimited && $isUpgradable) {
-                    continue;
-                }
-                if ($excludeLimitedNonUpgradable && !$isUnlimited && !$isUpgradable) {
-                    continue;
-                }
-            } elseif ($excludeFromBlockchain) {
-                $unique = json_decode_array($row['unique_gift'] ?? null, []);
-                if (!empty($unique['is_from_blockchain'])) {
-                    continue;
-                }
-            }
-
-            $filtered[] = ['row' => $row, 'meta' => $meta];
-        }
-
-        if ($sortByPrice) {
-            usort($filtered, static function (array $a, array $b): int {
-                $pa = (int) ($a['meta']['star_count'] ?? $a['row']['star_count'] ?? 0);
-                $pb = (int) ($b['meta']['star_count'] ?? $b['row']['star_count'] ?? 0);
-                return $pb <=> $pa;
-            });
-        }
-
-        $offset = max(0, (int) ($request->input('offset', '') !== '' ? $request->input('offset', 0) : 0));
-        $limit = $request->input('limit');
-        $limit = $limit === null || $limit === '' ? 100 : (int) $limit;
-        if ($limit < 1 || $limit > 100) {
-            throw TelegramApiException::badRequest('limit must be between 1 and 100');
-        }
-
-        $total = count($filtered);
-        $slice = array_slice($filtered, $offset, $limit);
-        $gifts = array_map(
-            static fn (array $item): array => self::ownedGiftRow($item['row'], $db, $ser, $item['meta']),
-            $slice
-        );
-
-        $out = ['total_count' => $total, 'gifts' => $gifts];
-        if ($offset + $limit < $total) {
-            $out['next_offset'] = (string) ($offset + $limit);
-        }
-        return $out;
-    }
-
-    /** Serialize one user_gifts row into OwnedGiftRegular / OwnedGiftUnique. */
-    public static function ownedGiftRow(array $row, Database $db, TelegramSerializer $ser, ?array $meta = null): array
-    {
-        $giftId = (string) ($row['gift_id'] ?? '');
-        if ($meta === null && $giftId !== '') {
-            $meta = $db->table('gifts')->where('gift_id', $giftId)->first();
-        }
-        $isUnique = ($row['gift_type'] ?? 'regular') === 'unique' || !empty($row['unique_gift']);
-        $sendDate = (int) (strtotime((string) ($row['created_at'] ?? '')) ?: time());
-
-        if ($isUnique) {
-            $unique = json_decode_array($row['unique_gift'] ?? null, []);
-            if (!$unique) {
-                $catalog = $db->table('unique_gifts')->where('gift_id', $giftId)->first();
-                if ($catalog) {
-                    $unique = self::uniqueGiftObject($catalog, $ser);
-                }
-            }
-            if (!$unique) {
-                $unique = self::uniqueGiftObject([
-                    'gift_id' => $giftId ?: 'gift',
-                    'base_name' => 'Gift',
-                    'name' => 'Gift #1',
-                    'number' => 1,
-                ], $ser);
-            }
-            $out = ['type' => 'unique', 'gift' => $unique, 'send_date' => $sendDate];
-        } else {
-            $gift = $meta !== null
-                ? self::giftObject($meta)
-                : self::giftObject([
-                    'gift_id' => $giftId ?: 'gift',
-                    'sticker' => json_decode_array($row['sticker'] ?? null, []),
-                    'star_count' => (int) ($row['star_count'] ?? 0),
-                ]);
-            $out = ['type' => 'regular', 'gift' => $gift, 'send_date' => $sendDate];
-        }
-
-        if (!empty($row['owned_gift_id'])) {
-            $out['owned_gift_id'] = (string) $row['owned_gift_id'];
-        }
-        if (!empty($row['sender_user_id'])) {
-            $sender = $ser->findUser((int) $row['sender_user_id']);
-            if ($sender) {
-                $out['sender_user'] = $ser->user($sender);
-            }
-        }
-        if (isset($row['text']) && $row['text'] !== null && $row['text'] !== '') {
-            $out['text'] = (string) $row['text'];
-        }
-        $entities = json_decode_array($row['text_entities'] ?? null, []);
-        if ($entities) {
-            $out['entities'] = $entities;
-        }
-        if ((int) ($row['is_private'] ?? 0) === 1) {
-            $out['is_private'] = true;
-        }
-        if ((int) ($row['is_saved'] ?? 0) === 1) {
-            $out['is_saved'] = true;
-        }
-        if ($isUnique) {
-            if ((int) ($row['is_transferred'] ?? 0) === 0) {
-                $out['can_be_transferred'] = true;
-            }
-        } else {
-            if ((int) ($row['is_upgradeable'] ?? 0) === 1) {
-                $out['can_be_upgraded'] = true;
-            }
-            if (!empty($row['unique_gift_number'])) {
-                $out['unique_gift_number'] = (int) $row['unique_gift_number'];
-            }
-        }
-
-        return $out;
-    }
-
-    /** Normalize a Gift object from a `gifts` row. */
-    public static function giftObject(array $row): array
-    {
-        $giftId = (string) ($row['gift_id'] ?? ($row['id'] ?? 'gift'));
-        $sticker = json_decode_array($row['sticker'] ?? null, []);
-        if (!$sticker) {
-            $sticker = [
-                'file_id' => 'gift_sticker_' . $giftId,
-                'file_unique_id' => 'gs_' . substr(md5($giftId), 0, 16),
-            ];
-        }
-        $out = [
-            'id' => $giftId,
-            'sticker' => self::stickerObject($sticker),
-            'star_count' => (int) ($row['star_count'] ?? 0),
-        ];
-        foreach (['upgrade_star_count' => 'int', 'total_count' => 'int', 'remaining_count' => 'int', 'personal_total_count' => 'int', 'personal_remaining_count' => 'int', 'unique_gift_variant_count' => 'int', 'published_date' => 'int'] as $field => $type) {
-            if (isset($row[$field]) && $row[$field] !== null) {
-                $out[$field] = (int) $row[$field];
-            }
-        }
-        if (!empty($row['is_premium'])) {
-            $out['is_premium'] = true;
-        }
-        if (!empty($row['has_colors'])) {
-            $out['has_colors'] = true;
-        }
-        $background = json_decode_array($row['background'] ?? null, []);
-        if ($background) {
-            $out['background'] = $background;
-        }
-        return $out;
-    }
-
-    /** Normalize a UniqueGift object from a `unique_gifts` row. */
-    public static function uniqueGiftObject(array $row, ?TelegramSerializer $ser = null): array
-    {
-        $model = json_decode_array($row['model'] ?? null, []);
-        $symbol = json_decode_array($row['symbol'] ?? null, []);
-        $backdrop = json_decode_array($row['backdrop'] ?? null, []);
-
-        $modelOut = [
-            'name' => (string) ($model['name'] ?? 'Model'),
-            'sticker' => self::stickerObject(is_array($model['sticker'] ?? null) ? $model['sticker'] : []),
-            'rarity_per_mille' => (int) ($model['rarity_per_mille'] ?? 0),
-            'rarity' => (string) ($model['rarity'] ?? 'Common'),
-        ];
-        $symbolOut = [
-            'name' => (string) ($symbol['name'] ?? 'Symbol'),
-            'sticker' => self::stickerObject(is_array($symbol['sticker'] ?? null) ? $symbol['sticker'] : []),
-            'rarity_per_mille' => (int) ($symbol['rarity_per_mille'] ?? 0),
-        ];
-        $colors = is_array($backdrop['colors'] ?? null) ? $backdrop['colors'] : [];
-        $backdropOut = [
-            'name' => (string) ($backdrop['name'] ?? 'Backdrop'),
-            'colors' => [
-                'center_color' => (int) ($colors['center_color'] ?? 0),
-                'edge_color' => (int) ($colors['edge_color'] ?? 0),
-                'symbol_color' => (int) ($colors['symbol_color'] ?? 0),
-                'text_color' => (int) ($colors['text_color'] ?? 0),
-            ],
-            'rarity_per_mille' => (int) ($backdrop['rarity_per_mille'] ?? 0),
-        ];
-
-        $out = [
-            'gift_id' => (string) ($row['gift_id'] ?? ''),
-            'base_name' => (string) ($row['base_name'] ?? 'Gift'),
-            'name' => (string) ($row['name'] ?? 'Gift #1'),
-            'number' => (int) ($row['number'] ?? 1),
-            'model' => $modelOut,
-            'symbol' => $symbolOut,
-            'backdrop' => $backdropOut,
-        ];
-        if (!empty($row['is_premium'])) {
-            $out['is_premium'] = true;
-        }
-        if (!empty($row['is_burned'])) {
-            $out['is_burned'] = true;
-        }
-        if (!empty($row['is_from_blockchain'])) {
-            $out['is_from_blockchain'] = true;
-        }
-        $giftColors = json_decode_array($row['colors'] ?? null, []);
-        if ($giftColors && isset($giftColors['light_theme_main_color'])) {
-            $out['colors'] = $giftColors;
-        }
-        if (!empty($row['publisher_chat_id']) && $ser) {
-            $chat = $ser->chat((int) $row['publisher_chat_id']);
-            if ($chat) {
-                $out['publisher_chat'] = $chat;
-            }
-        }
-        return $out;
-    }
-
-    /** Minimal valid Sticker object (sticker, model/symbol stickers in gifts). */
-    public static function stickerObject(array $sticker): array
-    {
-        $out = [
-            'file_id' => (string) ($sticker['file_id'] ?? ''),
-            'file_unique_id' => (string) ($sticker['file_unique_id'] ?? ''),
-            'type' => (string) ($sticker['type'] ?? 'regular'),
-            'width' => (int) ($sticker['width'] ?? 512),
-            'height' => (int) ($sticker['height'] ?? 512),
-            'is_animated' => (bool) ($sticker['is_animated'] ?? false),
-            'is_video' => (bool) ($sticker['is_video'] ?? false),
-        ];
-        foreach (['emoji', 'set_name', 'custom_emoji_id'] as $field) {
-            if (!empty($sticker[$field])) {
-                $out[$field] = (string) $sticker[$field];
-            }
-        }
-        if (!empty($sticker['emoji_list'])) {
-            $out['emoji_list'] = is_array($sticker['emoji_list']) ? $sticker['emoji_list'] : json_decode_array($sticker['emoji_list'], []);
-        }
-        if (!empty($sticker['keywords'])) {
-            $out['keywords'] = is_array($sticker['keywords']) ? $sticker['keywords'] : json_decode_array($sticker['keywords'], []);
-        }
-        if (!empty($sticker['mask_position'])) {
-            $out['mask_position'] = is_array($sticker['mask_position']) ? $sticker['mask_position'] : json_decode_array($sticker['mask_position'], []);
-        }
-        if (isset($sticker['file_size']) && $sticker['file_size'] !== null) {
-            $out['file_size'] = (int) $sticker['file_size'];
-        }
-        if (!empty($sticker['thumbnail']) && is_array($sticker['thumbnail'])) {
-            $out['thumbnail'] = $sticker['thumbnail'];
-        }
-        return $out;
     }
 }
