@@ -49,7 +49,8 @@ class MessageWidgetController extends BotApiController
         $allowQueries = $this->msg->boolVal($request, 'allow_queries');
         $widgetId = 'w_' . bin2hex(random_bytes(12));
 
-        $widget = ['id' => $widgetId, 'html' => $html];
+        // Widget.id identifies a shared widget and is omitted when the widget is not shared.
+        $widget = $isShared ? ['id' => $widgetId, 'html' => $html] : ['html' => $html];
         if ($width !== null) {
             $widget['width'] = $width;
         }
@@ -215,8 +216,13 @@ class MessageWidgetController extends BotApiController
         if (($message['content_type'] ?? '') !== 'widget') {
             throw TelegramApiException::badRequest('message is not a widget');
         }
+        $widgetRow = $this->db->table('widgets')->where('message_id', $message['id'])->where('bot_id', $botId)->first();
+        if (!$widgetRow) {
+            throw TelegramApiException::badRequest("message can't be edited");
+        }
 
         $widget = json_decode_array($message['content_data'] ?? null, []);
+        $publicData = null;
         if ($request->has('public_data')) {
             $publicData = (string) $request->input('public_data');
             if (strlen($publicData) > 1024) {
@@ -234,11 +240,14 @@ class MessageWidgetController extends BotApiController
 
         $this->msg->applyEdit($message, ['content_data' => $widget]);
 
-        if (!empty($widget['id'])) {
-            $this->db->table('widgets')->where('widget_id', $widget['id'])->where('bot_id', $botId)->update([
-                'public_data' => $widget['public_data'] ?? null,
-                'chat_data' => $widget['chat_data'] ?? null,
-            ]);
+        $this->db->table('widgets')->where('id', $widgetRow['id'])->update([
+            'public_data' => $widget['public_data'] ?? null,
+            'chat_data' => $widget['chat_data'] ?? null,
+        ]);
+
+        // Public data is shared by every message that shows the shared widget.
+        if ($publicData !== null && !empty($widgetRow['is_shared']) && !empty($widgetRow['widget_id'])) {
+            $this->syncSharedPublicData((string) $widgetRow['widget_id'], $botId, $publicData);
         }
 
         return $this->ok(true);
@@ -259,10 +268,38 @@ class MessageWidgetController extends BotApiController
         if (strlen($publicData) > 1024) {
             throw TelegramApiException::badRequest('public_data is too long');
         }
-        $this->db->table('shared_widgets')->where('id', $shared['id'])->update([
+        $this->syncSharedPublicData($widgetId, $botId, $publicData);
+        return $this->ok(true);
+    }
+
+    /**
+     * Update the public_data of a shared widget and mirror it into every stored
+     * message that shows the widget (public data is the same wherever it is shown).
+     */
+    private function syncSharedPublicData(string $widgetId, int $botId, string $publicData): void
+    {
+        $this->db->table('shared_widgets')->where('widget_id', $widgetId)->where('bot_id', $botId)->update([
             'public_data' => $publicData,
             'updated_at' => now(),
         ]);
-        return $this->ok(true);
+        $widgetRows = $this->db->table('widgets')->where('widget_id', $widgetId)->where('bot_id', $botId)->get();
+        foreach ($widgetRows as $widgetRow) {
+            $this->db->table('widgets')->where('id', $widgetRow['id'])->update(['public_data' => $publicData]);
+            if (empty($widgetRow['message_id'])) {
+                continue;
+            }
+            $message = $this->db->table('messages')->where('id', $widgetRow['message_id'])->first();
+            if (!$message || ($message['content_type'] ?? '') !== 'widget') {
+                continue;
+            }
+            $content = json_decode_array($message['content_data'] ?? null, []);
+            if ($content === []) {
+                continue;
+            }
+            $content['public_data'] = $publicData;
+            $this->db->table('messages')->where('id', $message['id'])->update([
+                'content_data' => json_encode($content, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            ]);
+        }
     }
 }

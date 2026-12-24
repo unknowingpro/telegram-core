@@ -24,8 +24,8 @@ class RichContentBuilder
             throw TelegramApiException::badRequest("can't parse checklist");
         }
         $title = trim((string) ($input['title'] ?? ''));
-        if ($title === '' || mb_strlen($title) > 256) {
-            throw TelegramApiException::badRequest('checklist title must be 1-256 characters');
+        if ($title === '' || mb_strlen($title) > 255) {
+            throw TelegramApiException::badRequest('checklist title must be 1-255 characters');
         }
         [$titleText, $titleEntities] = $this->parser->parseTextEntities(
             $title,
@@ -34,8 +34,8 @@ class RichContentBuilder
         );
 
         $tasksIn = $input['tasks'] ?? null;
-        if (!is_array($tasksIn) || count($tasksIn) < 1 || count($tasksIn) > 100) {
-            throw TelegramApiException::badRequest('checklist must contain 1-100 tasks');
+        if (!is_array($tasksIn) || count($tasksIn) < 1 || count($tasksIn) > 30) {
+            throw TelegramApiException::badRequest('checklist must contain 1-30 tasks');
         }
         $tasks = [];
         $seen = [];
@@ -83,9 +83,19 @@ class RichContentBuilder
         if (!is_array($input)) {
             throw TelegramApiException::badRequest("can't parse rich_message");
         }
-        $blocks = $input['blocks'] ?? null;
-        if (!is_array($blocks) || $blocks === []) {
-            $source = $input['html'] ?? $input['markdown'] ?? null;
+        $hasBlocks = array_key_exists('blocks', $input) && $input['blocks'] !== null;
+        $hasHtml = array_key_exists('html', $input) && $input['html'] !== null;
+        $hasMarkdown = array_key_exists('markdown', $input) && $input['markdown'] !== null;
+        if ((int) $hasBlocks + (int) $hasHtml + (int) $hasMarkdown !== 1) {
+            throw TelegramApiException::badRequest('rich_message must contain exactly one of blocks, html or markdown');
+        }
+        if ($hasBlocks) {
+            $blocks = $input['blocks'];
+            if (!is_array($blocks) || $blocks === []) {
+                throw TelegramApiException::badRequest('rich_message blocks must be a non-empty array');
+            }
+        } else {
+            $source = $hasHtml ? $input['html'] : $input['markdown'];
             if (!is_string($source) || $source === '') {
                 throw TelegramApiException::badRequest('rich_message must contain blocks or html/markdown');
             }

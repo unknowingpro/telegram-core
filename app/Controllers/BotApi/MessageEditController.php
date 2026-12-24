@@ -244,8 +244,14 @@ class MessageEditController extends BotApiController
         $botId = $this->botUserId($request);
         $this->msg->assertBusinessConnection($this->msg->str($request, 'business_connection_id'), $botId);
 
-        $chat = $this->requireBotChat($request);
-        $message = $this->requireMessage((int) $chat['id'], $this->intParam($request, 'message_id') ?? 0, 'message to edit not found');
+        $target = $this->msg->resolveEditTarget($request, $botId);
+        if ($target['inline']) {
+            return $this->ok(true);
+        }
+        $message = $target['message'];
+        if (($message['content_type'] ?? '') !== 'checklist') {
+            throw TelegramApiException::badRequest('message is not a checklist');
+        }
 
         $changes = [
             'content_type' => 'checklist',
