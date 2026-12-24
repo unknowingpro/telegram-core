@@ -12,6 +12,9 @@ $router->get('/file/{file_id}', 'App\Controllers\MediaFileController@serve');
 // Matches Telegram Bot API format exactly
 $router->get('/file/bot{token}/{file_path:.*}', 'App\Controllers\MediaFileController@serveBotFile');
 
+// Local invoice payment page (link returned by createInvoiceLink)
+$router->get('/invoice/{start_parameter}/{id}', 'App\Controllers\InvoiceController@show');
+
 // Telegram webhook endpoint (receives bot updates)
 $router->post('/webhook/{token}', 'App\Controllers\BotApi\WebhookController@handle');
 
