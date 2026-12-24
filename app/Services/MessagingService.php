@@ -428,9 +428,9 @@ class MessagingService
      *
      * @return array<string,mixed>
      */
-    public function resolveEditTarget(Request $r, int $botId): array
+    public function resolveEditTarget(Request $r, int $botId, bool $allowInline = true): array
     {
-        $inline = $this->str($r, 'inline_message_id');
+        $inline = $allowInline ? $this->str($r, 'inline_message_id') : null;
         if ($inline !== null) {
             return ['inline' => true];
         }

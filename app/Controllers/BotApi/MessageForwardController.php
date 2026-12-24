@@ -75,7 +75,7 @@ class MessageForwardController extends BotApiController
     public function copyMessage(Request $request, string $token): Response
     {
         $botId = $this->botUserId($request);
-        $source = $this->loadForwardSource($request, $botId, false);
+        $source = $this->loadForwardSource($request, $botId, true);
         $toChat = $this->requireBotChat($request);
 
         $override = [
@@ -107,7 +107,11 @@ class MessageForwardController extends BotApiController
 
         $sources = [];
         foreach (array_values($ids) as $id) {
-            $sources[] = $this->requireMessage((int) $fromChat['id'], (int) $id, 'message to copy not found');
+            $source = $this->requireMessage((int) $fromChat['id'], (int) $id, 'message to copy not found');
+            if (!empty($source['has_protected_content'])) {
+                throw TelegramApiException::badRequest("message can't be forwarded");
+            }
+            $sources[] = $source;
         }
 
         $result = [];

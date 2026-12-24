@@ -29,6 +29,9 @@ class MessageWidgetController extends BotApiController
 
         $options = [];
         $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+        // Sent widgets automatically have protected content and cannot be forwarded.
+        $payload['has_protected_content'] = true;
+        $payload['is_protected'] = true;
 
         $html = (string) $request->input('html');
         if ($html === '' || strlen($html) > 32768) {
@@ -130,6 +133,9 @@ class MessageWidgetController extends BotApiController
 
         $options = [];
         $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
+        // Sent widgets automatically have protected content and cannot be forwarded.
+        $payload['has_protected_content'] = true;
+        $payload['is_protected'] = true;
 
         $widgetId = (string) $request->input('widget_id');
         $shared = $this->db->table('shared_widgets')
