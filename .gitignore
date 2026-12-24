@@ -38,6 +38,9 @@ Thumbs.db
 # Documentation - not for repo
 /docs/
 
+# Local Telegram Bot API spec (runtime resource, not tracked)
+/resources/
+
 # Test & temp files
 *.tmp
 *.bak
