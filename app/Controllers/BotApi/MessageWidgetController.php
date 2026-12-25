@@ -214,6 +214,15 @@ class MessageWidgetController extends BotApiController
         $botId = $this->botUserId($request);
         $inline = $this->msg->str($request, 'inline_message_id');
         if ($inline !== null) {
+            $widgetRow = $this->db->table('widgets')
+                ->where('inline_message_id', $inline)
+                ->where('bot_id', $botId)
+                ->first();
+            if (!$widgetRow) {
+                throw TelegramApiException::badRequest('message to edit not found');
+            }
+            $content = null;
+            $this->applyWidgetData($request, $widgetRow, $content, $botId);
             return $this->ok(true);
         }
 
@@ -227,34 +236,9 @@ class MessageWidgetController extends BotApiController
             throw TelegramApiException::badRequest("message can't be edited");
         }
 
-        $widget = json_decode_array($message['content_data'] ?? null, []);
-        $publicData = null;
-        if ($request->has('public_data')) {
-            $publicData = (string) $request->input('public_data');
-            if (strlen($publicData) > 1024) {
-                throw TelegramApiException::badRequest('public_data is too long');
-            }
-            $widget['public_data'] = $publicData;
-        }
-        if ($request->has('chat_data')) {
-            $chatData = (string) $request->input('chat_data');
-            if (strlen($chatData) > 1024) {
-                throw TelegramApiException::badRequest('chat_data is too long');
-            }
-            $widget['chat_data'] = $chatData;
-        }
-
-        $this->msg->applyEdit($message, ['content_data' => $widget]);
-
-        $this->db->table('widgets')->where('id', $widgetRow['id'])->update([
-            'public_data' => $widget['public_data'] ?? null,
-            'chat_data' => $widget['chat_data'] ?? null,
-        ]);
-
-        // Public data is shared by every message that shows the shared widget.
-        if ($publicData !== null && !empty($widgetRow['is_shared']) && !empty($widgetRow['widget_id'])) {
-            $this->syncSharedPublicData((string) $widgetRow['widget_id'], $botId, $publicData);
-        }
+        $content = json_decode_array($message['content_data'] ?? null, []);
+        $this->applyWidgetData($request, $widgetRow, $content, $botId);
+        $this->msg->applyEdit($message, ['content_data' => $content]);
 
         return $this->ok(true);
     }
@@ -270,19 +254,76 @@ class MessageWidgetController extends BotApiController
         if (!$shared) {
             throw TelegramApiException::badRequest('widget not found');
         }
-        $publicData = (string) $request->input('public_data');
-        if (strlen($publicData) > 1024) {
-            throw TelegramApiException::badRequest('public_data is too long');
-        }
+        $publicData = $this->widgetDataValue($request, 'public_data');
         $this->syncSharedPublicData($widgetId, $botId, $publicData);
         return $this->ok(true);
     }
 
     /**
-     * Update the public_data of a shared widget and mirror it into every stored
-     * message that shows the widget (public data is the same wherever it is shown).
+     * Update public_data / chat_data on a widget row and (when given) its message content.
+     * Public data of a shared widget is mirrored into every place that shows it.
      */
-    private function syncSharedPublicData(string $widgetId, int $botId, string $publicData): void
+    private function applyWidgetData(Request $request, array $widgetRow, ?array &$content, int $botId): void
+    {
+        $update = [];
+        $publicProvided = false;
+        $publicValue = null;
+
+        if ($request->has('public_data')) {
+            $publicProvided = true;
+            $publicValue = $this->widgetDataValue($request, 'public_data');
+            $update['public_data'] = $publicValue;
+            if ($content !== null) {
+                if ($publicValue === null) {
+                    unset($content['public_data']);
+                } else {
+                    $content['public_data'] = $publicValue;
+                }
+            }
+        }
+        if ($request->has('chat_data')) {
+            $chatValue = $this->widgetDataValue($request, 'chat_data');
+            $update['chat_data'] = $chatValue;
+            if ($content !== null) {
+                if ($chatValue === null) {
+                    unset($content['chat_data']);
+                } else {
+                    $content['chat_data'] = $chatValue;
+                }
+            }
+        }
+
+        if ($update !== []) {
+            $this->db->table('widgets')->where('id', $widgetRow['id'])->update($update);
+        }
+
+        if ($publicProvided && !empty($widgetRow['is_shared']) && !empty($widgetRow['widget_id'])) {
+            $this->syncSharedPublicData((string) $widgetRow['widget_id'], $botId, $publicValue);
+        }
+    }
+
+    /** Widget data value: 0-1024 bytes; an empty string removes the value. */
+    private function widgetDataValue(Request $request, string $field): ?string
+    {
+        $raw = $request->input($field);
+        if ($raw === null) {
+            return null;
+        }
+        if (!is_scalar($raw)) {
+            throw TelegramApiException::badRequest("can't parse {$field}: String expected");
+        }
+        $value = (string) $raw;
+        if (strlen($value) > 1024) {
+            throw TelegramApiException::badRequest($field . ' is too long');
+        }
+        return $value === '' ? null : $value;
+    }
+
+    /**
+     * Update the public_data of a shared widget and mirror it into every stored
+     * message and inline widget row that shows the widget.
+     */
+    private function syncSharedPublicData(string $widgetId, int $botId, ?string $publicData): void
     {
         $this->db->table('shared_widgets')->where('widget_id', $widgetId)->where('bot_id', $botId)->update([
             'public_data' => $publicData,
@@ -302,7 +343,11 @@ class MessageWidgetController extends BotApiController
             if ($content === []) {
                 continue;
             }
-            $content['public_data'] = $publicData;
+            if ($publicData === null) {
+                unset($content['public_data']);
+            } else {
+                $content['public_data'] = $publicData;
+            }
             $this->db->table('messages')->where('id', $message['id'])->update([
                 'content_data' => json_encode($content, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
             ]);

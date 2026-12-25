@@ -51,7 +51,7 @@ class MessagingService
         $this->parser = new TextEntityParser();
         $this->media = new MediaContentBuilder($this->db, $this->ser, null, $this->parser);
         $this->polls = new PollBuilder($this->db, $this->ser, $this->parser);
-        $this->rich = new RichContentBuilder($this->parser);
+        $this->rich = new RichContentBuilder($this->parser, $this->media);
         $this->ephemeral = new EphemeralMessageService($this->db, $this->access);
         $this->forward = new ForwardService(
             $this->ser,
@@ -369,9 +369,9 @@ class MessagingService
     }
 
     /** @return array<string,mixed> RichMessage object */
-    public function buildRichMessage(mixed $input): array
+    public function buildRichMessage(mixed $input, Request $r, int $botId): array
     {
-        return $this->rich->buildRichMessage($input);
+        return $this->rich->buildRichMessage($input, $r, $botId);
     }
 
     // ------------------------------------------------------------------

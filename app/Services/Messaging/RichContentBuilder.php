@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Services\Messaging;
 
+use App\Core\Request;
 use App\Core\TelegramApiException;
 use App\Services\BotApi\SpecRegistry;
 
@@ -12,10 +13,12 @@ use App\Services\BotApi\SpecRegistry;
 class RichContentBuilder
 {
     private TextEntityParser $parser;
+    private MediaContentBuilder $media;
 
-    public function __construct(?TextEntityParser $parser = null)
+    public function __construct(?TextEntityParser $parser = null, ?MediaContentBuilder $media = null)
     {
         $this->parser = $parser ?? new TextEntityParser();
+        $this->media = $media ?? new MediaContentBuilder();
     }
 
     /** @return array<string,mixed> Checklist object */
@@ -79,7 +82,7 @@ class RichContentBuilder
     }
 
     /** @return array<string,mixed> RichMessage object */
-    public function buildRichMessage(mixed $input): array
+    public function buildRichMessage(mixed $input, Request $r, int $botId): array
     {
         if (!is_array($input)) {
             throw TelegramApiException::badRequest("can't parse rich_message");
@@ -108,6 +111,60 @@ class RichContentBuilder
         $out = ['blocks' => array_values($blocks)];
         if (!empty($input['is_rtl'])) {
             $out['is_rtl'] = true;
+        }
+        if (!empty($input['skip_entity_detection'])) {
+            $out['skip_entity_detection'] = true;
+        }
+        if (array_key_exists('media', $input) && $input['media'] !== null) {
+            $out['media'] = $this->buildMediaAttachments($input['media'], $r, $botId);
+        }
+        return $out;
+    }
+
+    /**
+     * Validate InputRichMessageMedia items, resolve every media file and return the stored list.
+     *
+     * @return array<int, array{id: string, type: string, media: array<int|string, mixed>}>
+     */
+    private function buildMediaAttachments(mixed $items, Request $r, int $botId): array
+    {
+        if (!is_array($items) || !array_is_list($items)) {
+            throw TelegramApiException::badRequest("can't parse rich_message media: Array of InputRichMessageMedia expected");
+        }
+        if (count($items) > 50) {
+            throw TelegramApiException::badRequest('rich_message media must contain at most 50 items');
+        }
+        $seen = [];
+        $out = [];
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                throw TelegramApiException::badRequest("can't parse rich_message media");
+            }
+            $id = $item['id'] ?? null;
+            if (!is_string($id) || preg_match('/^[A-Za-z0-9_-]{1,64}$/', $id) !== 1) {
+                throw TelegramApiException::badRequest("can't parse rich_message media: id must be 1-64 characters A-Z, a-z, 0-9, _ or -");
+            }
+            if (isset($seen[$id])) {
+                throw TelegramApiException::badRequest("can't parse rich_message media: duplicate id \"{$id}\"");
+            }
+            $seen[$id] = true;
+
+            $mediaIn = $item['media'] ?? null;
+            if (!is_array($mediaIn)) {
+                throw TelegramApiException::badRequest("can't parse rich_message media: media is empty");
+            }
+            $type = strtolower((string) ($mediaIn['type'] ?? ''));
+            if (!in_array($type, ['animation', 'audio', 'document', 'photo', 'video', 'voice_note'], true)) {
+                throw TelegramApiException::badRequest("can't parse rich_message media: unsupported type \"{$type}\"");
+            }
+            $mediaValue = $mediaIn['media'] ?? null;
+            if ($mediaValue === null || $mediaValue === '' || $mediaValue === []) {
+                throw TelegramApiException::badRequest("can't parse rich_message media: media is empty");
+            }
+
+            // Captions and other properties of the inner InputMedia are ignored by the rich message.
+            $built = $this->media->buildMediaContent($type, $mediaIn, $r, $botId);
+            $out[] = ['id' => $id, 'type' => $type, 'media' => $built['content_data']];
         }
         return $out;
     }

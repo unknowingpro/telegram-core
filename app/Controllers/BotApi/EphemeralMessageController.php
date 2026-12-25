@@ -30,7 +30,7 @@ class EphemeralMessageController extends BotApiController
         $rich = $request->input('rich_message');
         if (is_array($rich)) {
             $changes['content_type'] = 'rich_message';
-            $changes['content_data'] = $this->msg->buildRichMessage($rich);
+            $changes['content_data'] = $this->msg->buildRichMessage($rich, $request, $botId);
             $changes['text'] = null;
             $changes['entities'] = null;
         } else {

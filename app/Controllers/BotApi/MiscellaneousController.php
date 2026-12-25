@@ -6,6 +6,7 @@ namespace App\Controllers\BotApi;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\Messaging\WidgetContentBuilder;
 
 /**
  * Miscellaneous controller — join-request queries, guest queries, suggested posts,
@@ -13,6 +14,14 @@ use App\Core\TelegramApiException;
  */
 class MiscellaneousController extends BotApiController
 {
+    private WidgetContentBuilder $widgets;
+
+    public function __construct()
+    {
+        parent::__construct();
+        $this->widgets = new WidgetContentBuilder($this->db);
+    }
+
     /** answerChatJoinRequestQuery — result must be approve | decline | queue */
     public function answerChatJoinRequestQuery(Request $request, string $token): Response
     {
@@ -63,25 +72,39 @@ class MiscellaneousController extends BotApiController
         $inlineMessageId = 'guest_' . bin2hex(random_bytes(12));
         $botUserId = $this->botUserId($request);
 
-        $row = $this->db->table('guest_queries')->where('guest_query_id', $guestQueryId)->first();
-        $answer = json_encode(['result' => $result, 'inline_message_id' => $inlineMessageId], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        if ($row) {
-            $this->db->table('guest_queries')->where('id', $row['id'])->update([
-                'answered' => 1,
-                'answer' => $answer,
-                'answered_at' => now(),
-            ]);
-        } else {
-            $this->db->table('guest_queries')->insert([
-                'guest_query_id' => $guestQueryId,
-                'bot_id' => $botUserId,
-                'payload' => json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-                'answered' => 1,
-                'answer' => $answer,
-                'answered_at' => now(),
-                'created_at' => now(),
-            ]);
-        }
+        $this->db->transaction(function ($db) use ($result, $botUserId, $inlineMessageId, $guestQueryId): void {
+            $widgetRow = $this->widgets->inlineWidgetRow($result, $botUserId, $inlineMessageId);
+            $row = $db->table('guest_queries')->where('guest_query_id', $guestQueryId)->first();
+            $answer = json_encode(['result' => $result, 'inline_message_id' => $inlineMessageId], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($row) {
+                $oldAnswer = json_decode_array($row['answer'] ?? null, []);
+                $oldInline = $oldAnswer['inline_message_id'] ?? null;
+                if (is_string($oldInline) && $oldInline !== '') {
+                    $db->table('widgets')
+                        ->where('inline_message_id', $oldInline)
+                        ->where('bot_id', $botUserId)
+                        ->delete();
+                }
+                $db->table('guest_queries')->where('id', $row['id'])->update([
+                    'answered' => 1,
+                    'answer' => $answer,
+                    'answered_at' => now(),
+                ]);
+            } else {
+                $db->table('guest_queries')->insert([
+                    'guest_query_id' => $guestQueryId,
+                    'bot_id' => $botUserId,
+                    'payload' => json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                    'answered' => 1,
+                    'answer' => $answer,
+                    'answered_at' => now(),
+                    'created_at' => now(),
+                ]);
+            }
+            if ($widgetRow !== null) {
+                $db->table('widgets')->insert($widgetRow);
+            }
+        });
 
         return $this->ok(['inline_message_id' => $inlineMessageId]);
     }

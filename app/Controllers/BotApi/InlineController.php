@@ -6,12 +6,21 @@ namespace App\Controllers\BotApi;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
+use App\Services\Messaging\WidgetContentBuilder;
 
 /**
  * Inline controller — inline query answers, prepared messages/buttons, web app and widget queries.
  */
 class InlineController extends BotApiController
 {
+    private WidgetContentBuilder $widgets;
+
+    public function __construct()
+    {
+        parent::__construct();
+        $this->widgets = new WidgetContentBuilder($this->db);
+    }
+
     /** answerInlineQuery — stores the answer (max 50 results) and returns True. */
     public function answerInlineQuery(Request $request, string $token): Response
     {
@@ -141,19 +150,31 @@ class InlineController extends BotApiController
         $inlineMessageId = 'im_' . bin2hex(random_bytes(12));
         $botUserId = $this->botUserId($request);
 
-        $existing = $this->db->table('web_app_queries')->where('query_id', $webAppQueryId)->first();
-        $data = [
-            'bot_id' => $botUserId,
-            'result' => json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            'inline_message_id' => $inlineMessageId,
-        ];
-        if ($existing) {
-            $this->db->table('web_app_queries')->where('id', $existing['id'])->update($data);
-        } else {
-            $data['query_id'] = $webAppQueryId;
-            $data['created_at'] = now();
-            $this->db->table('web_app_queries')->insert($data);
-        }
+        $this->db->transaction(function ($db) use ($result, $botUserId, $inlineMessageId, $webAppQueryId): void {
+            $widgetRow = $this->widgets->inlineWidgetRow($result, $botUserId, $inlineMessageId);
+            $existing = $db->table('web_app_queries')->where('query_id', $webAppQueryId)->first();
+            $data = [
+                'bot_id' => $botUserId,
+                'result' => json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'inline_message_id' => $inlineMessageId,
+            ];
+            if ($existing) {
+                if (!empty($existing['inline_message_id'])) {
+                    $db->table('widgets')
+                        ->where('inline_message_id', (string) $existing['inline_message_id'])
+                        ->where('bot_id', $botUserId)
+                        ->delete();
+                }
+                $db->table('web_app_queries')->where('id', $existing['id'])->update($data);
+            } else {
+                $data['query_id'] = $webAppQueryId;
+                $data['created_at'] = now();
+                $db->table('web_app_queries')->insert($data);
+            }
+            if ($widgetRow !== null) {
+                $db->table('widgets')->insert($widgetRow);
+            }
+        });
 
         return $this->ok(['inline_message_id' => $inlineMessageId]);
     }

@@ -195,7 +195,7 @@ class MessageContentController extends BotApiController
 
         $options = [];
         $payload = $this->msg->buildSendPayload($request, $chatId, $botId, $options);
-        $payload['content_data'] = $this->msg->buildRichMessage($request->input('rich_message'));
+        $payload['content_data'] = $this->msg->buildRichMessage($request->input('rich_message'), $request, $botId);
 
         $row = $this->msg->createMessage($chatId, $botId, 'rich_message', $payload, $options);
         return $this->ok($this->ser->message($row));
@@ -238,7 +238,7 @@ class MessageContentController extends BotApiController
         if ((int) $request->input('draft_id') === 0) {
             throw TelegramApiException::badRequest('draft_id must be non-zero');
         }
-        $this->msg->buildRichMessage($request->input('rich_message'));
+        $this->msg->buildRichMessage($request->input('rich_message'), $request, $botId);
         return $this->ok(true);
     }
 }
