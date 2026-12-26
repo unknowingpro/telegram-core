@@ -139,22 +139,28 @@ class ClientService
         $this->db->table('chat_permissions')->insert($row);
     }
 
-    public function lastMessage(int $chatId): ?array
+    public function lastMessage(int $chatId, ?int $clearedBefore = null): ?array
     {
-        return $this->db->rawFetch(
-            'SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL AND is_ephemeral = 0 ORDER BY message_id DESC LIMIT 1',
-            [$chatId]
-        );
+        $sql = 'SELECT * FROM messages WHERE chat_id = ? AND deleted_at IS NULL AND is_ephemeral = 0';
+        $bindings = [$chatId];
+        if ($clearedBefore !== null && $clearedBefore > 0) {
+            $sql .= ' AND message_id > ?';
+            $bindings[] = $clearedBefore;
+        }
+        $sql .= ' ORDER BY message_id DESC LIMIT 1';
+        return $this->db->rawFetch($sql, $bindings);
     }
 
-    public function unreadCount(int $chatId, int $userId, ?int $lastReadMessageId): int
+    public function unreadCount(int $chatId, int $userId, ?int $lastReadMessageId, ?int $clearedBefore = null): int
     {
+        // Messages up to the later of last-read and cleared-history are not unread.
+        $threshold = max((int) ($lastReadMessageId ?? 0), $clearedBefore !== null ? (int) $clearedBefore : 0);
         return $this->db->table('messages')
             ->where('chat_id', $chatId)
             ->where('deleted_at', null)
             ->where('is_ephemeral', 0)
             ->where('sender_id', '<>', $userId)
-            ->where('message_id', '>', (int) ($lastReadMessageId ?? 0))
+            ->where('message_id', '>', $threshold)
             ->count();
     }
 

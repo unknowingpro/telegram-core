@@ -8,8 +8,10 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\TelegramApiException;
 use App\Services\BotApi\ChatAccessService;
+use App\Services\BotApi\MediaAccessService;
 use App\Services\ChatPermissionService;
 use App\Services\ClientApi\ClientService;
+use App\Services\FileService;
 
 /**
  * Client API — chat list, chat creation, membership and read/typing state.
@@ -26,44 +28,70 @@ class ChatController extends ClientApiController
         $this->permissions = new ChatPermissionService($this->db);
     }
 
-    /** GET /api/chats — chats of the current user with last message and unread count. */
+    /**
+     * GET /api/chats — chats of the current user with last message and unread count.
+     * Query: archived=1 (only archived chats; default excludes archived), folder_id=<int>.
+     */
     public function index(Request $request): Response
     {
         $uid = $this->userId($request);
+        $archived = $request->bool('archived', false);
+        $where = "cm.user_id = ? AND cm.is_sender_chat = 0
+               AND cm.status IN ('creator','administrator','member','restricted')
+               AND cm.is_archived = " . ($archived ? '1' : '0');
+        $bindings = [$uid];
+        $folderRaw = $request->input('folder_id');
+        if ($folderRaw !== null && $folderRaw !== '') {
+            if (!is_numeric($folderRaw)) {
+                throw TelegramApiException::badRequest('invalid folder_id');
+            }
+            $where .= ' AND cm.folder_id = ?';
+            $bindings[] = (int) $folderRaw;
+        }
+
         $rows = $this->db->rawFetchAll(
             "SELECT c.*, cm.status AS member_status, cm.role AS member_role,
-                    cm.custom_title AS member_custom_title, cm.last_read_message_id
+                    cm.custom_title AS member_custom_title, cm.last_read_message_id,
+                    cm.is_pinned, cm.is_archived, cm.mute_until, cm.folder_id,
+                    cm.cleared_before_message_id, cm.draft_text, cm.draft_date
              FROM chat_members cm
              JOIN chats c ON c.id = cm.chat_id
-             WHERE cm.user_id = ? AND cm.is_sender_chat = 0
-               AND cm.status IN ('creator','administrator','member','restricted')",
-            [$uid]
+             WHERE {$where}",
+            $bindings
         );
 
         $items = [];
         foreach ($rows as $row) {
             $chatId = (int) $row['id'];
-            $last = $this->chats->lastMessage($chatId);
+            $settings = $this->chatSettings($row);
+            $clearedBefore = $settings['cleared_before_message_id'] > 0 ? $settings['cleared_before_message_id'] : null;
+            $last = $this->chats->lastMessage($chatId, $clearedBefore);
             $lastRead = $row['last_read_message_id'] !== null ? (int) $row['last_read_message_id'] : null;
-            $items[] = [
+            $item = [
                 'chat' => $this->ser->chat($row),
                 'member_status' => $row['member_status'],
                 'member_role' => $row['member_role'],
                 'last_read_message_id' => $lastRead,
-                'unread_count' => $this->chats->unreadCount($chatId, $uid, $lastRead),
+                'unread_count' => $this->chats->unreadCount($chatId, $uid, $lastRead, $clearedBefore),
                 'last_message' => $last ? $this->ser->message($last) : null,
-                '_sort' => $last
-                    ? (int) $last['date']
-                    : (strtotime((string) ($row['updated_at'] ?? $row['created_at'] ?? 'now')) ?: 0),
-                '_id' => $chatId,
             ];
+            foreach ($settings as $key => $value) {
+                $item[$key] = $value;
+            }
+            $item['_sort'] = $last
+                ? (int) $last['date']
+                : (strtotime((string) ($row['updated_at'] ?? $row['created_at'] ?? 'now')) ?: 0);
+            $item['_id'] = $chatId;
+            $item['_pinned'] = $settings['is_pinned'] ? 1 : 0;
+            $items[] = $item;
         }
 
         usort($items, static function (array $a, array $b): int {
-            return ($b['_sort'] <=> $a['_sort']) ?: ($b['_id'] <=> $a['_id']);
+            return ($b['_pinned'] <=> $a['_pinned'])
+                ?: (($b['_sort'] <=> $a['_sort']) ?: ($b['_id'] <=> $a['_id']));
         });
         foreach ($items as &$item) {
-            unset($item['_sort'], $item['_id']);
+            unset($item['_sort'], $item['_id'], $item['_pinned']);
         }
         unset($item);
 
@@ -94,6 +122,7 @@ class ChatController extends ClientApiController
                 throw TelegramApiException::badRequest('user not found');
             }
             $chat = $this->chats->ensurePrivateChat($uid, $peerId);
+            $this->assertNotBlocked((int) $chat['id'], $uid);
             return $this->ok($this->ser->chatFullInfo($chat));
         }
 
@@ -182,6 +211,9 @@ class ChatController extends ClientApiController
         $chatId = (int) $chat['id'];
         $lastRead = $member['last_read_message_id'] !== null ? (int) $member['last_read_message_id'] : null;
 
+        $settings = $this->chatSettings($member);
+        $clearedBefore = $settings['cleared_before_message_id'] > 0 ? $settings['cleared_before_message_id'] : null;
+
         $out = $this->ser->chatFullInfo($chat);
         $out['membership'] = [
             'status' => $member['status'],
@@ -189,8 +221,9 @@ class ChatController extends ClientApiController
             'custom_title' => $member['custom_title'] ?? null,
             'last_read_message_id' => $lastRead,
             'member_count' => (int) ($chat['member_count'] ?? 0),
-            'unread_count' => $this->chats->unreadCount($chatId, $uid, $lastRead),
+            'unread_count' => $this->chats->unreadCount($chatId, $uid, $lastRead, $clearedBefore),
         ];
+        $out['settings'] = $settings;
         return $this->ok($out);
     }
 
@@ -298,6 +331,368 @@ class ChatController extends ClientApiController
         ]);
         $this->access->refreshMemberCount($chatId);
         return $this->ok(true);
+    }
+
+    /** POST|PATCH /api/chats/{id} — edit chat title/description. */
+    public function update(Request $request, string $id): Response
+    {
+        $request->all();
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        if ($chat['type'] === 'private') {
+            throw TelegramApiException::badRequest("chat can't be edited");
+        }
+        $this->requireRight($member, 'can_change_info', 'change chat info');
+
+        $updates = [];
+        if ($request->has('title')) {
+            $titleRaw = $request->input('title');
+            if ($titleRaw !== null && !is_scalar($titleRaw)) {
+                throw TelegramApiException::badRequest('chat title must be 1-128 characters long');
+            }
+            $title = trim((string) $titleRaw);
+            $length = mb_strlen($title);
+            if ($length < 1 || $length > 128) {
+                throw TelegramApiException::badRequest('chat title must be 1-128 characters long');
+            }
+            $updates['title'] = $title;
+        }
+        if ($request->has('description')) {
+            $descRaw = $request->input('description');
+            if ($descRaw !== null && !is_scalar($descRaw)) {
+                throw TelegramApiException::badRequest('description must be at most 255 characters');
+            }
+            $description = $descRaw === null ? '' : trim((string) $descRaw);
+            if (mb_strlen($description) > 255) {
+                throw TelegramApiException::badRequest('description must be at most 255 characters');
+            }
+            $updates['description'] = $description === '' ? null : $description;
+        }
+        if ($updates === []) {
+            throw TelegramApiException::badRequest('no fields to update');
+        }
+
+        $this->db->table('chats')->where('id', $chatId)->update($updates);
+        $fresh = $this->db->table('chats')->where('id', $chatId)->first();
+        return $this->ok($this->ser->chatFullInfo($fresh));
+    }
+
+    /** POST /api/chats/{id}/photo — set chat photo from multipart photo/file or file_id. */
+    public function setPhoto(Request $request, string $id): Response
+    {
+        $request->all();
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        if ($chat['type'] === 'private') {
+            throw TelegramApiException::badRequest("chat photo can't be changed for private chats");
+        }
+        $this->requireRight($member, 'can_change_info', 'change chat photo');
+        $uid = $this->userId($request);
+        $media = $this->resolvePhoto($request, $uid);
+
+        $photo = [
+            'small_file_id' => $media['file_id'],
+            'small_file_unique_id' => $media['file_unique_id'],
+            'big_file_id' => $media['file_id'],
+            'big_file_unique_id' => $media['file_unique_id'],
+        ];
+        $this->db->table('chats')->where('id', $chatId)->update([
+            'photo_file_id' => $media['file_id'],
+            'photo' => json_encode($photo, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+        ]);
+        return $this->ok(true);
+    }
+
+    /** DELETE /api/chats/{id}/photo */
+    public function deletePhoto(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $this->requireRight($member, 'can_change_info', 'delete chat photo');
+        $this->db->table('chats')->where('id', $chat['id'])->update([
+            'photo_file_id' => null,
+            'photo' => null,
+        ]);
+        return $this->ok(true);
+    }
+
+    /** POST /api/chats/{id}/leave */
+    public function leave(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        if ($member['status'] === 'creator' && $chat['type'] !== 'private') {
+            throw TelegramApiException::badRequest("chat owner can't leave the chat");
+        }
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'status' => 'left',
+            'role' => 'member',
+            'is_member' => 0,
+            'updated_at' => now(),
+        ]);
+        $this->access->refreshMemberCount($chatId);
+        return $this->ok(true);
+    }
+
+    /** DELETE /api/chats/{id} — delete the chat (private: any member; groups/channels: creator only). */
+    public function destroy(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        $isPrivate = ($chat['type'] ?? '') === 'private';
+        if (!$isPrivate) {
+            $this->requireOwner($member, 'delete the chat');
+        }
+
+        $this->db->transaction(function (Database $db) use ($chatId, $isPrivate): void {
+            $msgRows = $db->rawFetchAll('SELECT id FROM messages WHERE chat_id = ?', [$chatId]);
+            $msgIds = array_map(static fn (array $r): int => (int) $r['id'], $msgRows);
+            $pollIds = [];
+            if ($msgIds !== []) {
+                $in = implode(',', array_fill(0, count($msgIds), '?'));
+                $db->raw("DELETE FROM message_reactions WHERE message_id IN ({$in})", $msgIds);
+                $pollRows = $db->rawFetchAll("SELECT id FROM polls WHERE message_id IN ({$in})", $msgIds);
+                foreach ($pollRows as $pollRow) {
+                    $pollIds[] = (int) $pollRow['id'];
+                }
+            }
+            $chatPollRows = $db->rawFetchAll('SELECT id FROM polls WHERE chat_id = ?', [$chatId]);
+            foreach ($chatPollRows as $pollRow) {
+                $pollIds[] = (int) $pollRow['id'];
+            }
+            $pollIds = array_values(array_unique($pollIds));
+            if ($pollIds !== []) {
+                $pin = implode(',', array_fill(0, count($pollIds), '?'));
+                $db->raw("DELETE FROM poll_votes WHERE poll_id IN ({$pin})", $pollIds);
+                $db->raw("DELETE FROM polls WHERE id IN ({$pin})", $pollIds);
+            }
+            $db->raw('DELETE FROM message_reactions WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM pinned_messages WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM invite_links WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM chat_join_requests WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM forum_topics WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM chat_folder_chats WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM chat_boosts WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM suggested_posts WHERE chat_id = ?', [$chatId]);
+            if (!$isPrivate) {
+                $db->raw('DELETE FROM stories WHERE chat_id = ?', [$chatId]);
+            }
+            $db->raw('DELETE FROM messages WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM chats WHERE id = ?', [$chatId]);
+        });
+        return $this->ok(true);
+    }
+
+    /** POST /api/chats/{id}/clear-history — hide all current messages for the caller. */
+    public function clearHistory(Request $request, string $id): Response
+    {
+        $request->all();
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        $row = $this->db->rawFetch(
+            'SELECT COALESCE(MAX(message_id), 0) AS m FROM messages WHERE chat_id = ?',
+            [$chatId]
+        );
+        $maxId = (int) ($row['m'] ?? 0);
+        $currentCleared = (int) ($member['cleared_before_message_id'] ?? 0);
+        $currentRead = (int) ($member['last_read_message_id'] ?? 0);
+        $this->db->table('chat_members')->where('id', $member['id'])->update([
+            'cleared_before_message_id' => max($currentCleared, $maxId),
+            'last_read_message_id' => max($currentRead, $maxId),
+            'draft_text' => null,
+            'draft_date' => null,
+            'updated_at' => now(),
+        ]);
+        return $this->ok(true);
+    }
+
+    /** GET /api/chats/{id}/admins */
+    public function admins(Request $request, string $id): Response
+    {
+        [$chat] = $this->requireMember($request, $id);
+        $rows = $this->db->table('chat_members')
+            ->where('chat_id', $chat['id'])
+            ->where('is_sender_chat', 0)
+            ->whereIn('status', ['creator', 'administrator'])
+            ->orderBy('id', 'ASC')
+            ->get();
+        usort($rows, static function (array $a, array $b): int {
+            $rank = static fn (array $r): int => ($r['status'] ?? '') === 'creator' ? 0 : 1;
+            return ($rank($a) <=> $rank($b)) ?: ((int) $a['id'] <=> (int) $b['id']);
+        });
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = $this->ser->chatMember($row);
+        }
+        return $this->ok($out);
+    }
+
+    /** GET /api/chats/{id}/banned */
+    public function banned(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $this->requireAdminOnly($member, 'view banned members');
+        $rows = $this->db->table('chat_members')
+            ->where('chat_id', $chat['id'])
+            ->where('is_sender_chat', 0)
+            ->where('status', 'kicked')
+            ->orderBy('id', 'ASC')
+            ->get();
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = $this->ser->chatMember($row);
+        }
+        return $this->ok($out);
+    }
+
+    /** GET /api/chats/{id}/settings — per-member chat settings. */
+    public function settings(Request $request, string $id): Response
+    {
+        [, $member] = $this->requireMember($request, $id);
+        return $this->ok($this->chatSettings($member));
+    }
+
+    /** POST|PATCH /api/chats/{id}/settings */
+    public function updateSettings(Request $request, string $id): Response
+    {
+        $request->all();
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        $uid = $this->userId($request);
+        $updates = [];
+
+        if ($request->has('is_pinned')) {
+            $updates['is_pinned'] = $request->bool('is_pinned', false) ? 1 : 0;
+        }
+        if ($request->has('is_archived')) {
+            $updates['is_archived'] = $request->bool('is_archived', false) ? 1 : 0;
+        }
+        if ($request->has('mute_until')) {
+            $muteRaw = $request->input('mute_until');
+            if ($muteRaw === null || $muteRaw === '') {
+                $updates['mute_until'] = null;
+            } else {
+                if (!is_numeric($muteRaw)) {
+                    throw TelegramApiException::badRequest('invalid mute_until');
+                }
+                $mute = (int) $muteRaw;
+                if ($mute === 0) {
+                    $updates['mute_until'] = null;
+                } elseif ($mute === -1) {
+                    $updates['mute_until'] = 2147483647;
+                } elseif ($mute > time()) {
+                    $updates['mute_until'] = $mute;
+                } else {
+                    throw TelegramApiException::badRequest('invalid mute_until');
+                }
+            }
+        }
+        if ($request->has('folder_id')) {
+            $folderRaw = $request->input('folder_id');
+            if ($folderRaw === null || $folderRaw === '') {
+                $updates['folder_id'] = null;
+            } else {
+                if (!is_numeric($folderRaw)) {
+                    throw TelegramApiException::badRequest('invalid folder_id');
+                }
+                $folderId = (int) $folderRaw;
+                $folder = $this->db->table('chat_folders')
+                    ->where('id', $folderId)
+                    ->where('user_id', $uid)
+                    ->first();
+                if (!$folder) {
+                    throw TelegramApiException::badRequest('folder not found');
+                }
+                $updates['folder_id'] = $folderId;
+            }
+        }
+        if ($request->has('draft_text')) {
+            $draftRaw = $request->input('draft_text');
+            if ($draftRaw === null) {
+                $updates['draft_text'] = null;
+                $updates['draft_date'] = null;
+            } else {
+                if (!is_scalar($draftRaw)) {
+                    throw TelegramApiException::badRequest('invalid draft_text');
+                }
+                $draft = (string) $draftRaw;
+                if (mb_strlen($draft) > 4096) {
+                    throw TelegramApiException::badRequest('draft_text is too long');
+                }
+                if ($draft === '') {
+                    $updates['draft_text'] = null;
+                    $updates['draft_date'] = null;
+                } else {
+                    $updates['draft_text'] = $draft;
+                    $updates['draft_date'] = time();
+                }
+            }
+        }
+        if ($updates === []) {
+            throw TelegramApiException::badRequest('no fields to update');
+        }
+        $updates['updated_at'] = now();
+        $this->db->table('chat_members')->where('id', $member['id'])->update($updates);
+        $fresh = $this->access->getMember($chatId, $uid);
+        return $this->ok($this->chatSettings($fresh ?? $member));
+    }
+
+    /** GET /api/chats/{id}/boosts */
+    public function boosts(Request $request, string $id): Response
+    {
+        [$chat] = $this->requireMember($request, $id);
+        $rows = $this->db->table('chat_boosts')
+            ->where('chat_id', $chat['id'])
+            ->orderBy('id', 'DESC')
+            ->get();
+        $out = [];
+        foreach ($rows as $row) {
+            $source = ($row['source'] ?? null) !== null && $row['source'] !== ''
+                ? json_decode_array($row['source'], [])
+                : null;
+            $out[] = [
+                'boost_id' => $row['boost_id'] ?? null,
+                'add_date' => ($row['add_date'] ?? null) !== null ? (int) $row['add_date'] : null,
+                'expiration_date' => ($row['expiration_date'] ?? null) !== null ? (int) $row['expiration_date'] : null,
+                'source' => $source,
+                'user_id' => ($row['user_id'] ?? null) !== null ? (int) $row['user_id'] : null,
+            ];
+        }
+        return $this->ok(['count' => count($out), 'boosts' => $out]);
+    }
+
+    /** Resolve a chat photo from a multipart upload (photo/file) or an accessible image file_id. */
+    private function resolvePhoto(Request $request, int $uid): array
+    {
+        $files = new FileService();
+        $file = $request->file('photo') ?? $request->file('file');
+        if (is_array($file) && (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE && !empty($file['tmp_name'])) {
+            if ((int) ($file['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+                throw TelegramApiException::badRequest('failed to upload file');
+            }
+            $mime = $files->inspectUpload($file);
+            if (!str_starts_with($mime, 'image/') || $mime === 'image/svg+xml') {
+                throw TelegramApiException::badRequest('wrong file type for photo');
+            }
+            return $files->storeUpload($file, $uid, 'chatphoto_');
+        }
+
+        $fileId = $request->input('file_id');
+        if (!is_string($fileId) || trim($fileId) === '') {
+            throw TelegramApiException::badRequest('photo is required');
+        }
+        $media = $files->findByFileId(trim($fileId));
+        if (!$media) {
+            throw TelegramApiException::badRequest('wrong file identifier/HTTP URL specified');
+        }
+        $mediaAccess = new MediaAccessService($this->db);
+        if ((int) ($media['user_id'] ?? 0) !== $uid && !$mediaAccess->canUserAccessMedia($media, $uid)) {
+            throw TelegramApiException::badRequest('wrong file identifier/HTTP URL specified');
+        }
+        $mime = (string) ($media['mime_type'] ?? '');
+        if (!str_starts_with($mime, 'image/') || $mime === 'image/svg+xml') {
+            throw TelegramApiException::badRequest('wrong file type for photo');
+        }
+        return $media;
     }
 
     /** POST /api/chats/{id}/read {message_id?} */
