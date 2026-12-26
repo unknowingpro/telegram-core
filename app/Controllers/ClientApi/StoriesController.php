@@ -52,6 +52,9 @@ class StoriesController extends ClientApiController
 
         $groups = [];
         foreach ($rows as $row) {
+            if (!$this->stories->isVisible($row, $uid)) {
+                continue;
+            }
             $authorId = (int) $row['chat_id'];
             if (!isset($groups[$authorId])) {
                 $user = $this->ser->user($authorId);

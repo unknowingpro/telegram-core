@@ -96,10 +96,32 @@ class ClientStoryService
         if ((int) ($row['is_deleted'] ?? 0) === 1) {
             return false;
         }
-        if ($viewerId !== null && (int) ($row['chat_id'] ?? 0) === $viewerId) {
+        $authorId = (int) ($row['chat_id'] ?? 0);
+        if ($viewerId !== null && $authorId === $viewerId) {
             return true;
         }
-        return (int) ($row['expire_date'] ?? 0) > time();
+        if ((int) ($row['expire_date'] ?? 0) <= time()) {
+            return false;
+        }
+        return $this->privacyAllows($authorId, $viewerId, 'stories');
+    }
+
+    /** Author privacy (user_settings.privacy.stories): everybody / contacts / nobody. */
+    private function privacyAllows(int $authorId, ?int $viewerId, string $key): bool
+    {
+        $row = $this->db->table('user_settings')->where('user_id', $authorId)->first();
+        $stored = $row ? json_decode_array($row['privacy'] ?? null, []) : [];
+        $value = isset($stored[$key]) && is_string($stored[$key]) ? $stored[$key] : 'everybody';
+        if ($value === 'everybody') {
+            return true;
+        }
+        if ($value === 'contacts' && $viewerId !== null) {
+            return $this->db->table('contacts')
+                ->where('user_id', $authorId)
+                ->where('contact_user_id', $viewerId)
+                ->exists();
+        }
+        return false;
     }
 
     public function findVisible(int $id, ?int $viewerId): ?array

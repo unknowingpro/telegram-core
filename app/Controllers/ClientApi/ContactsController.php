@@ -70,7 +70,7 @@ class ContactsController extends ClientApiController
             throw TelegramApiException::badRequest('user_id, username or phone is required');
         }
 
-        $target = $this->resolveTargetUser($request);
+        $target = $this->resolveTargetUser($request, $uid);
         if (!$target) {
             throw TelegramApiException::badRequest('user not found');
         }
@@ -147,7 +147,7 @@ class ContactsController extends ClientApiController
                 $skipped++;
                 continue;
             }
-            $target = $this->resolveTargetUserArray($item);
+            $target = $this->resolveTargetUserArray($item, $uid);
             if (!$target) {
                 $skipped++;
                 continue;
@@ -426,7 +426,7 @@ class ContactsController extends ClientApiController
     }
 
     /** Resolve the target user from POST /api/contacts body (user_id, username or phone). */
-    private function resolveTargetUser(Request $request): ?array
+    private function resolveTargetUser(Request $request, int $uid): ?array
     {
         $userIdRaw = $request->input('user_id');
         $usernameRaw = $request->input('username');
@@ -442,7 +442,7 @@ class ContactsController extends ClientApiController
             return $this->client->findUserByUsername($usernameRaw);
         }
         if (is_string($phoneRaw) && trim($phoneRaw) !== '') {
-            return $this->db->table('users')->where('phone', trim($phoneRaw))->first();
+            return $this->findUserByPhone(trim($phoneRaw), $uid);
         }
         return null;
     }
@@ -452,7 +452,7 @@ class ContactsController extends ClientApiController
      *
      * @param array<string, mixed> $item
      */
-    private function resolveTargetUserArray(array $item): ?array
+    private function resolveTargetUserArray(array $item, int $uid): ?array
     {
         $userIdRaw = $item['user_id'] ?? null;
         $usernameRaw = $item['username'] ?? null;
@@ -468,9 +468,22 @@ class ContactsController extends ClientApiController
             return $this->client->findUserByUsername($usernameRaw);
         }
         if (is_string($phoneRaw) && trim($phoneRaw) !== '') {
-            return $this->db->table('users')->where('phone', trim($phoneRaw))->first();
+            return $this->findUserByPhone(trim($phoneRaw), $uid);
         }
         return null;
+    }
+
+    /** Phone lookup respects the target user's phone_number privacy setting. */
+    private function findUserByPhone(string $phone, int $uid): ?array
+    {
+        $user = $this->db->table('users')->where('phone', $phone)->first();
+        if (!$user) {
+            return null;
+        }
+        if (!$this->profiles->privacyAllows((int) $user['id'], $uid, 'phone_number')) {
+            return null;
+        }
+        return $user;
     }
 
     private function escapeLike(string $q): string

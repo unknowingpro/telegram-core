@@ -30,7 +30,7 @@ class UserController extends ClientApiController
         if (!$user) {
             throw TelegramApiException::badRequest('user not found');
         }
-        return $this->ok($this->publicUser($user));
+        return $this->ok($this->publicUser($user, $this->userId($request)));
     }
 
     /** GET /api/users?username=alice */
@@ -65,7 +65,7 @@ class UserController extends ClientApiController
         );
         $out = [];
         foreach ($rows as $row) {
-            $out[] = $this->publicUser($row);
+            $out[] = $this->publicUser($row, $uid);
         }
         return $this->ok($out);
     }
@@ -88,7 +88,7 @@ class UserController extends ClientApiController
             $phone = $user['phone'] ?? null;
         }
 
-        $out = $this->publicUser($user);
+        $out = $this->publicUser($user, $uid);
         $out['phone'] = $phone;
         $out['is_contact'] = $contact !== null;
         $out['is_blocked'] = $this->profiles->isBlocked($uid, $targetId);
@@ -132,9 +132,13 @@ class UserController extends ClientApiController
     /** GET /api/users/{id}/gifts */
     public function gifts(Request $request, string $id): Response
     {
+        $uid = $this->userId($request);
         $targetId = $this->routeInt($id, 'user id');
         if (!$this->profiles->findUser($targetId)) {
             throw TelegramApiException::badRequest('user not found');
+        }
+        if (!$this->profiles->privacyAllows($targetId, $uid, 'gifts')) {
+            throw TelegramApiException::forbidden('gifts are hidden');
         }
         $limit = (int) $request->input('limit', 50);
         $limit = max(1, min(100, $limit));
@@ -173,16 +177,13 @@ class UserController extends ClientApiController
             ->orderBy('story_id', 'DESC')
             ->get();
 
+        $stories = new ClientStoryService($this->db, $this->ser);
         $out = [];
-        if (class_exists(ClientStoryService::class)) {
-            $stories = new ClientStoryService($this->db, $this->ser);
-            foreach ($rows as $row) {
-                $out[] = $stories->serialize($row, $uid);
+        foreach ($rows as $row) {
+            if (!$stories->isVisible($row, $uid)) {
+                continue;
             }
-        } else {
-            foreach ($rows as $row) {
-                $out[] = $this->fallbackStory($row, $uid);
-            }
+            $out[] = $stories->serialize($row, $uid);
         }
         return $this->ok($out);
     }
@@ -198,41 +199,15 @@ class UserController extends ClientApiController
         return $this->ok($this->profiles->commonChats($uid, $targetId));
     }
 
-    private function publicUser(array $user): array
+    private function publicUser(array $user, ?int $viewerId = null): array
     {
         $out = $this->ser->user($user) ?? [];
-        $out['bio'] = $user['bio'] ?? null;
+        $targetId = (int) ($user['id'] ?? 0);
+        $out['bio'] = $this->profiles->privacyAllows($targetId, $viewerId, 'bio') ? ($user['bio'] ?? null) : null;
         $out['is_verified'] = (bool) ($user['is_verified'] ?? false);
-        $out['last_seen_at'] = !empty($user['last_seen_at']) ? strtotime((string) $user['last_seen_at']) : null;
+        $showLastSeen = $this->profiles->privacyAllows($targetId, $viewerId, 'last_seen');
+        $out['last_seen_at'] = $showLastSeen && !empty($user['last_seen_at']) ? strtotime((string) $user['last_seen_at']) : null;
         return $out;
-    }
-
-    /**
-     * Minimal story object used only while ClientStoryService is not present.
-     */
-    private function fallbackStory(array $row, int $viewerId): array
-    {
-        $id = (int) $row['id'];
-        return [
-            'id' => $id,
-            'story_id' => (int) ($row['story_id'] ?? 0),
-            'chat_id' => (int) ($row['chat_id'] ?? 0),
-            'content' => json_decode_array($row['content'] ?? null, []) ?: null,
-            'caption' => $row['caption'] ?? null,
-            'caption_entities' => json_decode_array($row['caption_entities'] ?? null, []) ?: null,
-            'active_period' => ($row['active_period'] ?? null) !== null ? (int) $row['active_period'] : null,
-            'areas' => json_decode_array($row['areas'] ?? null, []) ?: null,
-            'date' => ($row['date'] ?? null) !== null ? (int) $row['date'] : null,
-            'expire_date' => ($row['expire_date'] ?? null) !== null ? (int) $row['expire_date'] : null,
-            'posted_at' => ($row['posted_at'] ?? null) !== null ? (int) $row['posted_at'] : null,
-            'edited_at' => ($row['edited_at'] ?? null) !== null ? (int) $row['edited_at'] : null,
-            'is_edited' => ($row['edited_at'] ?? null) !== null,
-            'views_count' => $this->db->table('story_views')->where('story_db_id', $id)->count(),
-            'is_viewed' => $this->db->table('story_views')
-                ->where('story_db_id', $id)
-                ->where('viewer_user_id', $viewerId)
-                ->exists(),
-        ];
     }
 
     private function escapeLike(string $q): string

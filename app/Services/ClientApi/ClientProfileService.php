@@ -125,6 +125,51 @@ class ClientProfileService
         return ['count' => count($chats), 'chats' => $chats];
     }
 
+    /**
+     * Stored privacy settings of a user with defaults (same defaults as MeController).
+     *
+     * @return array<string, string>
+     */
+    public function privacy(int $userId): array
+    {
+        $settings = [
+            'last_seen' => 'everybody',
+            'profile_photo' => 'everybody',
+            'stories' => 'everybody',
+            'calls' => 'everybody',
+            'voice_messages' => 'everybody',
+            'bio' => 'everybody',
+            'gifts' => 'everybody',
+            'phone_number' => 'nobody',
+        ];
+        $row = $this->db->table('user_settings')->where('user_id', $userId)->first();
+        if ($row) {
+            $stored = json_decode_array($row['privacy'] ?? null, []);
+            foreach ($settings as $key => $default) {
+                if (isset($stored[$key]) && is_string($stored[$key]) && in_array($stored[$key], ['everybody', 'contacts', 'nobody'], true)) {
+                    $settings[$key] = $stored[$key];
+                }
+            }
+        }
+        return $settings;
+    }
+
+    /** Whether $viewerId may see the $key privacy scope of $ownerId (self always allowed). */
+    public function privacyAllows(int $ownerId, ?int $viewerId, string $key): bool
+    {
+        if ($viewerId !== null && $viewerId === $ownerId) {
+            return true;
+        }
+        $value = $this->privacy($ownerId)[$key] ?? 'everybody';
+        if ($value === 'everybody') {
+            return true;
+        }
+        if ($value === 'contacts' && $viewerId !== null) {
+            return $this->contactRow($ownerId, $viewerId) !== null;
+        }
+        return false;
+    }
+
     public function commonChatsCount(int $userId, int $peerId): int
     {
         $row = $this->db->rawFetch(

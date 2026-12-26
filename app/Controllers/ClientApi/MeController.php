@@ -68,7 +68,11 @@ class MeController extends ClientApiController
                     ->where('username', $username)
                     ->where('id', '<>', $uid)
                     ->first();
-                if ($taken) {
+                $takenChat = $this->db->rawFetch(
+                    'SELECT id FROM chats WHERE LOWER(username) = LOWER(?) LIMIT 1',
+                    [$username]
+                );
+                if ($taken || $takenChat) {
                     throw TelegramApiException::badRequest('username is already taken');
                 }
                 $updates['username'] = $username;

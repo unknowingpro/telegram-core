@@ -23,13 +23,15 @@ class PinnedController extends ClientApiController
             'SELECT m.* FROM pinned_messages pm
              JOIN messages m ON m.id = pm.message_id AND m.chat_id = pm.chat_id
              WHERE pm.chat_id = ?
-             ORDER BY pm.pinned_at DESC, pm.id DESC
-             LIMIT 50',
+             ORDER BY pm.pinned_at DESC, pm.id DESC',
             [$chatId]
         );
 
         $out = [];
         foreach ($rows as $row) {
+            if (count($out) >= 50) {
+                break;
+            }
             if ($row['deleted_at'] !== null) {
                 continue;
             }
@@ -107,10 +109,17 @@ class PinnedController extends ClientApiController
         return $this->ok(true);
     }
 
-    /** Private chats: any member may pin. Other chats: creator or admin with can_pin_messages. */
+    /** Private chats: any member may pin. Channels also accept can_edit_messages. */
     private function requirePinRight(array $chat, array $member, string $action = 'pin messages'): void
     {
-        if (($chat['type'] ?? '') === 'private') {
+        $type = (string) ($chat['type'] ?? '');
+        if ($type === 'private') {
+            return;
+        }
+        if ($this->hasRight($member, 'can_pin_messages')) {
+            return;
+        }
+        if ($type === 'channel' && $this->hasRight($member, 'can_edit_messages')) {
             return;
         }
         $this->requireRight($member, 'can_pin_messages', $action);

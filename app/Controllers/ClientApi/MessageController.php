@@ -206,6 +206,7 @@ class MessageController extends ClientApiController
         [$chat] = $this->requireMember($request, $id);
         $uid = $this->userId($request);
         $chatId = (int) $chat['id'];
+        $this->assertNotBlocked($chatId, $uid);
         $mid = $this->routeInt($messageId, 'message id');
 
         $row = $this->access->requireMessage($chatId, $mid, 'message not found');
@@ -284,6 +285,7 @@ class MessageController extends ClientApiController
         [$chat, $member] = $this->requireMember($request, $id);
         $uid = $this->userId($request);
         $chatId = (int) $chat['id'];
+        $this->assertNotBlocked($chatId, $uid);
         $mid = $this->routeInt($messageId, 'message id');
 
         $row = $this->access->requireMessage($chatId, $mid, 'message not found');
@@ -303,6 +305,7 @@ class MessageController extends ClientApiController
         [$chat] = $this->requireMember($request, $id);
         $uid = $this->userId($request);
         $chatId = (int) $chat['id'];
+        $this->assertNotBlocked($chatId, $uid);
         $mid = $this->routeInt($messageId, 'message id');
 
         $row = $this->access->requireMessage($chatId, $mid, 'message not found');
@@ -335,6 +338,7 @@ class MessageController extends ClientApiController
     {
         [$chat] = $this->requireMember($request, $id);
         $chatId = (int) $chat['id'];
+        $this->assertNotBlocked($chatId, $this->userId($request));
         $mid = $this->routeInt($messageId, 'message id');
 
         $row = $this->access->requireMessage($chatId, $mid, 'message not found');

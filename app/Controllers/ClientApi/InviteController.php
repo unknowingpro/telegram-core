@@ -174,6 +174,12 @@ class InviteController extends ClientApiController
                 throw TelegramApiException::badRequest("can't join a private chat");
             }
             $chatId = (int) $chat['id'];
+            // Joining by raw chat id is only allowed for public chats (or when already a member).
+            $existingByChatId = $this->access->getMember($chatId, $uid);
+            if (!($existingByChatId && $this->access->isActiveMember($existingByChatId))
+                && trim((string) ($chat['username'] ?? '')) === '') {
+                throw TelegramApiException::badRequest('chat is not public');
+            }
         }
 
         if ($chat['type'] === 'private') {
@@ -260,6 +266,19 @@ class InviteController extends ClientApiController
         $existing = $this->access->getMember($chatId, $targetId);
         if ($existing && $existing['status'] === 'kicked') {
             throw TelegramApiException::badRequest('user is banned from this chat');
+        }
+        if (!($existing && $this->access->isActiveMember($existing)) && !empty($row['invite_link'])) {
+            $link = $this->db->table('invite_links')->where('invite_link', (string) $row['invite_link'])->first();
+            if ($link && $link['member_limit'] !== null) {
+                $active = $this->db->table('chat_members')
+                    ->where('chat_id', $chatId)
+                    ->where('is_sender_chat', 0)
+                    ->whereIn('status', ['creator', 'administrator', 'member', 'restricted'])
+                    ->count();
+                if ($active >= (int) $link['member_limit']) {
+                    throw TelegramApiException::badRequest('invite link expired');
+                }
+            }
         }
 
         $this->access->addMember($chatId, $targetId, 'member');

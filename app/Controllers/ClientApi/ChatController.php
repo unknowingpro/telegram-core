@@ -467,6 +467,7 @@ class ChatController extends ClientApiController
             }
             $db->raw('DELETE FROM message_reactions WHERE chat_id = ?', [$chatId]);
             $db->raw('DELETE FROM pinned_messages WHERE chat_id = ?', [$chatId]);
+            $db->raw('DELETE FROM ephemeral_messages WHERE chat_id = ?', [$chatId]);
             $db->raw('DELETE FROM invite_links WHERE chat_id = ?', [$chatId]);
             $db->raw('DELETE FROM chat_join_requests WHERE chat_id = ?', [$chatId]);
             $db->raw('DELETE FROM forum_topics WHERE chat_id = ?', [$chatId]);

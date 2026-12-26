@@ -71,6 +71,7 @@ class SearchController extends ClientApiController
         $chatRows = $this->db->rawFetchAll(
             "SELECT * FROM chats
              WHERE type IN ('group','supergroup','channel')
+               AND username IS NOT NULL AND username <> ''
                AND (username LIKE ? OR title LIKE ?)
              ORDER BY id ASC LIMIT 10",
             [$like, $like]
