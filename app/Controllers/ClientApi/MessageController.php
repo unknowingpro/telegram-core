@@ -12,12 +12,18 @@ use App\Services\ClientApi\ClientMediaService;
 use App\Services\MessageMutationService;
 
 /**
- * Client API — message history, sending (text and media), editing, deleting and reactions.
+ * Client API — message history, sending (text and media), editing, deleting, reactions,
+ * search, media browsing, forwarding and polls.
  * Edits, deletes and reactions go through the shared MessageMutationService so the client
  * API follows the same content-type rules as the Bot API.
  */
 class MessageController extends ClientApiController
 {
+    /** Content types accepted by the shared-media listing filter. */
+    private const MEDIA_FILTER_TYPES = [
+        'photo', 'video', 'audio', 'document', 'animation', 'voice', 'video_note', 'sticker', 'live_photo', 'paid_media',
+    ];
+
     private MessageMutationService $mutations;
     private ClientMediaService $media;
     private ClientInputSanitizer $sanitizer;
@@ -35,8 +41,9 @@ class MessageController extends ClientApiController
     /** GET /api/chats/{id}/messages?limit=&before_id=&after_id= */
     public function index(Request $request, string $id): Response
     {
-        [$chat] = $this->requireMember($request, $id);
+        [$chat, $member] = $this->requireMember($request, $id);
         $chatId = (int) $chat['id'];
+        $cleared = $this->clearedBefore($member);
 
         $limit = (int) $request->input('limit', 50);
         $limit = max(1, min(100, $limit));
@@ -46,7 +53,8 @@ class MessageController extends ClientApiController
         $query = $this->db->table('messages')
             ->where('chat_id', $chatId)
             ->whereNull('deleted_at')
-            ->where('is_ephemeral', 0);
+            ->where('is_ephemeral', 0)
+            ->where('message_id', '>', $cleared);
 
         if ($before !== null && $before !== '' && is_numeric($before)) {
             $rows = $query->where('message_id', '<', (int) $before)
@@ -81,6 +89,8 @@ class MessageController extends ClientApiController
         [$chat, $member] = $this->requireMember($request, $id);
         $uid = $this->userId($request);
         $chatId = (int) $chat['id'];
+
+        $this->assertNotBlocked($chatId, $uid);
 
         $mediaType = $this->media->requestedType($request);
         $this->permissions->assertClientCanSend($chat, $member, $mediaType ?? 'text');
@@ -353,4 +363,516 @@ class MessageController extends ClientApiController
         return $this->ok($out);
     }
 
+    // ------------------------------------------------------------------
+    // Read: single message, context, search, shared media
+    // ------------------------------------------------------------------
+
+    /** GET /api/chats/{id}/messages/{messageId} */
+    public function show(Request $request, string $id, string $messageId): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $mid = $this->routeInt($messageId, 'message id');
+        $row = $this->requireVisibleMessage((int) $chat['id'], $mid, $this->clearedBefore($member));
+        return $this->ok($this->ser->message($row));
+    }
+
+    /** GET /api/chats/{id}/messages/{messageId}/context?limit= */
+    public function context(Request $request, string $id, string $messageId): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        $cleared = $this->clearedBefore($member);
+        $mid = $this->routeInt($messageId, 'message id');
+        $anchor = $this->requireVisibleMessage($chatId, $mid, $cleared);
+
+        $limit = (int) $request->input('limit', 10);
+        $limit = max(1, min(50, $limit));
+
+        $base = $this->db->table('messages')
+            ->where('chat_id', $chatId)
+            ->whereNull('deleted_at')
+            ->where('is_ephemeral', 0)
+            ->where('message_id', '>', $cleared);
+
+        $before = $base->where('message_id', '<', $mid)
+            ->orderBy('message_id', 'DESC')
+            ->limit($limit)
+            ->get();
+        $before = array_reverse($before);
+        $after = $base->where('message_id', '>', $mid)
+            ->orderBy('message_id', 'ASC')
+            ->limit($limit)
+            ->get();
+
+        $out = [];
+        foreach (array_merge($before, [$anchor], $after) as $row) {
+            $out[] = $this->ser->message($row);
+        }
+        return $this->ok(['messages' => $out]);
+    }
+
+    /** GET /api/chats/{id}/messages/search?q=&limit=&before_id=&after_id= */
+    public function search(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+
+        $qRaw = $request->input('q');
+        $q = is_string($qRaw) ? trim($qRaw) : '';
+        if ($q === '') {
+            throw TelegramApiException::badRequest('query is required');
+        }
+        if (mb_strlen($q) > 256) {
+            throw TelegramApiException::badRequest('query is too long');
+        }
+
+        $limit = (int) $request->input('limit', 50);
+        $limit = max(1, min(100, $limit));
+
+        $like = $this->likePattern($q);
+        $query = $this->db->table('messages')
+            ->where('chat_id', $chatId)
+            ->whereNull('deleted_at')
+            ->where('is_ephemeral', 0)
+            ->where('message_id', '>', $this->clearedBefore($member))
+            ->whereRaw('`text` LIKE ? OR `caption` LIKE ?', [$like, $like]);
+
+        $before = $request->input('before_id');
+        if ($before !== null && $before !== '' && is_numeric($before)) {
+            $query = $query->where('message_id', '<', (int) $before);
+        }
+        $after = $request->input('after_id');
+        if ($after !== null && $after !== '' && is_numeric($after)) {
+            $query = $query->where('message_id', '>', (int) $after);
+        }
+
+        $total = $query->count();
+        $rows = $query->orderBy('message_id', 'DESC')->limit($limit)->get();
+
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = $this->ser->message($row);
+        }
+        return $this->ok(['total_count' => $total, 'messages' => $out]);
+    }
+
+    /** GET /api/chats/{id}/media?type=&limit=&before_id=&after_id= */
+    public function media(Request $request, string $id): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+
+        $typeRaw = $request->input('type');
+        $type = is_string($typeRaw) ? strtolower(trim($typeRaw)) : '';
+        if ($type !== '' && !in_array($type, self::MEDIA_FILTER_TYPES, true)) {
+            throw TelegramApiException::badRequest('invalid media type');
+        }
+
+        $limit = (int) $request->input('limit', 50);
+        $limit = max(1, min(100, $limit));
+
+        $query = $this->db->table('messages')
+            ->where('chat_id', $chatId)
+            ->whereNull('deleted_at')
+            ->where('is_ephemeral', 0)
+            ->where('message_id', '>', $this->clearedBefore($member))
+            ->where('content_type', '<>', 'text');
+        if ($type !== '') {
+            $query = $query->where('content_type', $type);
+        }
+
+        $before = $request->input('before_id');
+        if ($before !== null && $before !== '' && is_numeric($before)) {
+            $query = $query->where('message_id', '<', (int) $before);
+        }
+        $after = $request->input('after_id');
+        if ($after !== null && $after !== '' && is_numeric($after)) {
+            $query = $query->where('message_id', '>', (int) $after);
+        }
+
+        $total = $query->count();
+        $rows = $query->orderBy('message_id', 'DESC')->limit($limit)->get();
+
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = $this->ser->message($row);
+        }
+        return $this->ok(['total_count' => $total, 'messages' => $out]);
+    }
+
+    // ------------------------------------------------------------------
+    // Forwarding
+    // ------------------------------------------------------------------
+
+    /** POST /api/chats/{id}/messages/{messageId}/forward {to_chat_id} */
+    public function forward(Request $request, string $id, string $messageId): Response
+    {
+        $request->all(); // surface malformed JSON body as 400
+        [$chat, $member] = $this->requireMember($request, $id);
+        $uid = $this->userId($request);
+        $chatId = (int) $chat['id'];
+        $mid = $this->routeInt($messageId, 'message id');
+        $source = $this->requireVisibleMessage($chatId, $mid, $this->clearedBefore($member));
+
+        $toChatId = $this->targetChatId($request);
+        [$toChat, $toMember] = $this->requireTargetChat($toChatId, $uid);
+        $this->assertCanForward($source, $toChat, $toMember, $uid, $toChatId);
+
+        $created = $this->createForwarded($source, $toChatId, $uid);
+        return $this->ok($this->ser->message($created));
+    }
+
+    /** POST /api/chats/{id}/messages/forward {to_chat_id, message_ids: []} */
+    public function forwardMany(Request $request, string $id): Response
+    {
+        $request->all(); // surface malformed JSON body as 400
+        [$chat, $member] = $this->requireMember($request, $id);
+        $uid = $this->userId($request);
+        $chatId = (int) $chat['id'];
+        $cleared = $this->clearedBefore($member);
+
+        $toChatId = $this->targetChatId($request);
+        [$toChat, $toMember] = $this->requireTargetChat($toChatId, $uid);
+
+        $idsRaw = $request->input('message_ids');
+        if (is_string($idsRaw)) {
+            $decoded = json_decode($idsRaw, true);
+            $idsRaw = json_last_error() === JSON_ERROR_NONE ? $decoded : null;
+        }
+        if (!is_array($idsRaw) || $idsRaw === [] || count($idsRaw) > 100) {
+            throw TelegramApiException::badRequest('message_ids must be an array of 1-100 message ids');
+        }
+        $unique = [];
+        foreach ($idsRaw as $value) {
+            if (is_int($value) || (is_string($value) && preg_match('/^\d+$/', trim($value)) === 1)) {
+                $unique[(int) $value] = true;
+                continue;
+            }
+            throw TelegramApiException::badRequest('message_ids must be an array of 1-100 message ids');
+        }
+        $ids = array_keys($unique);
+        if ($ids === [] || count($ids) > 100) {
+            throw TelegramApiException::badRequest('message_ids must be an array of 1-100 message ids');
+        }
+
+        $sources = [];
+        foreach ($ids as $mid) {
+            $source = $this->access->messageByApiId($chatId, (int) $mid);
+            if (!$source || (int) ($source['is_ephemeral'] ?? 0) === 1 || (int) $source['message_id'] <= $cleared) {
+                continue; // missing or hidden messages are skipped
+            }
+            if (!empty($source['has_protected_content'])) {
+                throw TelegramApiException::badRequest("message can't be forwarded");
+            }
+            $sources[] = $source;
+        }
+
+        // Check each distinct send permission required by the forwarded content types.
+        $checked = [];
+        foreach ($sources as $source) {
+            $type = $this->sendPermissionType((string) ($source['content_type'] ?? 'text'));
+            if (!isset($checked[$type])) {
+                $this->perm->assertClientCanSend($toChat, $toMember, $type);
+                $checked[$type] = true;
+            }
+        }
+        $this->assertNotBlocked($toChatId, $uid);
+
+        $out = [];
+        foreach ($sources as $source) {
+            $out[] = $this->ser->message($this->createForwarded($source, $toChatId, $uid));
+        }
+        return $this->ok($out);
+    }
+
+    // ------------------------------------------------------------------
+    // Polls
+    // ------------------------------------------------------------------
+
+    /** POST /api/chats/{id}/messages/{messageId}/vote {option_ids: []} */
+    public function vote(Request $request, string $id, string $messageId): Response
+    {
+        $request->all(); // surface malformed JSON body as 400
+        [$chat, $member] = $this->requireMember($request, $id);
+        $uid = $this->userId($request);
+        $chatId = (int) $chat['id'];
+        $mid = $this->routeInt($messageId, 'message id');
+        $message = $this->requireVisibleMessage($chatId, $mid, $this->clearedBefore($member));
+
+        if (!$request->has('option_ids')) {
+            throw TelegramApiException::badRequest('invalid option_ids');
+        }
+        $rawIds = $request->input('option_ids');
+        if (is_string($rawIds)) {
+            $decoded = json_decode($rawIds, true);
+            $rawIds = json_last_error() === JSON_ERROR_NONE ? $decoded : null;
+        }
+        if (!is_array($rawIds)) {
+            throw TelegramApiException::badRequest('invalid option_ids');
+        }
+        $unique = [];
+        foreach ($rawIds as $value) {
+            if (is_int($value) || (is_string($value) && preg_match('/^\d+$/', trim($value)) === 1)) {
+                $unique[(int) $value] = true;
+                continue;
+            }
+            throw TelegramApiException::badRequest('invalid option_ids');
+        }
+        $optionIds = array_keys($unique);
+        sort($optionIds);
+
+        $poll = $this->db->table('polls')->where('message_id', $message['id'])->first();
+        if (!$poll) {
+            throw TelegramApiException::badRequest('poll not found');
+        }
+        $pollId = (int) $poll['id'];
+        $options = json_decode_array($poll['options'] ?? null, []);
+        $optionCount = count($options);
+        foreach ($optionIds as $oid) {
+            if ($oid < 0 || $oid >= $optionCount) {
+                throw TelegramApiException::badRequest('invalid option_ids');
+            }
+        }
+
+        if (!empty($poll['is_closed']) || ((int) ($poll['close_date'] ?? 0) > 0 && (int) $poll['close_date'] <= time())) {
+            throw TelegramApiException::badRequest('poll has ended');
+        }
+        if (($poll['type'] ?? 'regular') === 'quiz' && count($optionIds) > 1) {
+            throw TelegramApiException::badRequest('too many options');
+        }
+        if (empty($poll['allows_multiple_answers']) && count($optionIds) > 1) {
+            throw TelegramApiException::badRequest('too many options');
+        }
+
+        $pollRow = $this->db->transaction(function () use ($pollId, $uid, $optionIds, $optionCount, $message): array {
+            $existing = $this->db->rawFetch(
+                'SELECT * FROM poll_votes WHERE poll_id = ? AND user_id = ? AND voter_chat_id IS NULL ORDER BY id ASC LIMIT 1',
+                [$pollId, $uid]
+            );
+            $existingIds = $existing ? array_map('intval', json_decode_array($existing['option_ids'] ?? null, [])) : [];
+            sort($existingIds);
+
+            // Serialize concurrent votes on the same poll (locks the poll row until commit).
+            $pollState = $this->db->rawFetch('SELECT * FROM polls WHERE id = ? FOR UPDATE', [$pollId]);
+            if ($existing && empty($pollState['allows_revoting']) && $existingIds !== $optionIds) {
+                throw TelegramApiException::badRequest("vote can't be changed");
+            }
+
+            if ($optionIds === []) {
+                if ($existing) {
+                    $this->db->table('poll_votes')->where('id', $existing['id'])->delete();
+                }
+            } elseif ($existing) {
+                $this->db->table('poll_votes')->where('id', $existing['id'])->update([
+                    'option_ids' => json_encode($optionIds, JSON_UNESCAPED_UNICODE),
+                ]);
+            } else {
+                $this->db->table('poll_votes')->insert([
+                    'poll_id' => $pollId,
+                    'user_id' => $uid,
+                    'voter_chat_id' => null,
+                    'option_ids' => json_encode($optionIds, JSON_UNESCAPED_UNICODE),
+                    'created_at' => now(),
+                ]);
+            }
+
+            // Recompute voter counts per option and the distinct voter total.
+            $votes = $this->db->rawFetchAll('SELECT option_ids FROM poll_votes WHERE poll_id = ?', [$pollId]);
+            $counts = array_fill(0, $optionCount, 0);
+            foreach ($votes as $voteRow) {
+                foreach (json_decode_array($voteRow['option_ids'] ?? null, []) as $idx) {
+                    if (is_int($idx) || (is_string($idx) && ctype_digit($idx))) {
+                        $idx = (int) $idx;
+                        if (isset($counts[$idx])) {
+                            $counts[$idx]++;
+                        }
+                    }
+                }
+            }
+            $currentOptions = json_decode_array($pollState['options'] ?? null, []);
+            foreach ($currentOptions as $i => &$opt) {
+                if (is_array($opt)) {
+                    $opt['voter_count'] = $counts[$i] ?? 0;
+                }
+            }
+            unset($opt);
+
+            $this->db->table('polls')->where('id', $pollId)->update([
+                'options' => json_encode($currentOptions, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                'total_voter_count' => count($votes),
+            ]);
+
+            $freshPoll = $this->db->table('polls')->where('id', $pollId)->first();
+            $pollObject = $this->ser->poll($freshPoll);
+            // Keep the Poll stored inside the message content in sync with the tally.
+            $this->db->table('messages')->where('id', $message['id'])->update([
+                'content_data' => json_encode($pollObject, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            ]);
+            return $freshPoll;
+        });
+
+        return $this->ok($this->ser->poll($pollRow));
+    }
+
+    /** GET /api/chats/{id}/messages/{messageId}/poll */
+    public function poll(Request $request, string $id, string $messageId): Response
+    {
+        [$chat, $member] = $this->requireMember($request, $id);
+        $chatId = (int) $chat['id'];
+        $mid = $this->routeInt($messageId, 'message id');
+        $message = $this->requireVisibleMessage($chatId, $mid, $this->clearedBefore($member));
+
+        $poll = $this->db->table('polls')->where('message_id', $message['id'])->first();
+        if (!$poll) {
+            throw TelegramApiException::badRequest('poll not found');
+        }
+        $vote = $this->db->rawFetch(
+            'SELECT option_ids FROM poll_votes WHERE poll_id = ? AND user_id = ? AND voter_chat_id IS NULL ORDER BY id ASC LIMIT 1',
+            [$poll['id'], $this->userId($request)]
+        );
+        $voted = $vote ? array_values(array_map('intval', json_decode_array($vote['option_ids'] ?? null, []))) : [];
+
+        return $this->ok([
+            'poll' => $this->ser->poll($poll),
+            'voted_option_ids' => $voted,
+        ]);
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    private function clearedBefore(array $member): int
+    {
+        return max(0, (int) ($member['cleared_before_message_id'] ?? 0));
+    }
+
+    private function requireVisibleMessage(int $chatId, int $mid, int $cleared): array
+    {
+        $row = $this->access->messageByApiId($chatId, $mid);
+        if (!$row || (int) ($row['is_ephemeral'] ?? 0) === 1 || (int) $row['message_id'] <= $cleared) {
+            throw TelegramApiException::badRequest('message not found');
+        }
+        return $row;
+    }
+
+    private function likePattern(string $q): string
+    {
+        return '%' . addcslashes($q, '\\%_') . '%';
+    }
+
+    private function targetChatId(Request $request): int
+    {
+        $raw = $request->input('to_chat_id');
+        if ($raw === null || $raw === '') {
+            $raw = $request->input('chat_id');
+        }
+        if ($raw === null || $raw === '') {
+            throw TelegramApiException::badRequest('to_chat_id is required');
+        }
+        if (!is_int($raw) && !(is_string($raw) && preg_match('/^-?\d+$/', trim($raw)) === 1)) {
+            throw TelegramApiException::badRequest('invalid to_chat_id');
+        }
+        return (int) $raw;
+    }
+
+    /** @return array{0: array, 1: array} [target chat row, caller member row] */
+    private function requireTargetChat(int $chatId, int $uid): array
+    {
+        $targetChat = $this->chatRow($chatId);
+        $targetMember = $this->access->getMember($chatId, $uid);
+        if (!$this->access->isActiveMember($targetMember)) {
+            throw TelegramApiException::forbidden('user is not a member of the chat');
+        }
+        return [$targetChat, $targetMember];
+    }
+
+    private function assertCanForward(array $source, array $toChat, array $toMember, int $uid, int $toChatId): void
+    {
+        if (!empty($source['has_protected_content'])) {
+            throw TelegramApiException::badRequest("message can't be forwarded");
+        }
+        $type = $this->sendPermissionType((string) ($source['content_type'] ?? 'text'));
+        $this->perm->assertClientCanSend($toChat, $toMember, $type);
+        $this->assertNotBlocked($toChatId, $uid);
+    }
+
+    /** Map a source content type onto a ChatPermissionService send-permission type. */
+    private function sendPermissionType(string $contentType): string
+    {
+        return match ($contentType) {
+            'photo', 'video', 'animation', 'video_note', 'audio', 'voice', 'document', 'sticker' => $contentType,
+            default => 'text',
+        };
+    }
+
+    /** Build and persist a forwarded copy of a source message for the given user. */
+    private function createForwarded(array $source, int $toChatId, int $uid): array
+    {
+        $contentType = (string) (($source['content_type'] ?? '') !== '' ? $source['content_type'] : 'text');
+        $entities = json_decode_array($source['entities'] ?? null, []);
+        $captionEntities = json_decode_array($source['caption_entities'] ?? null, []);
+        $contentData = json_decode_array($source['content_data'] ?? null, []);
+        $linkPreview = json_decode_array($source['link_preview_options'] ?? null, []);
+        $existingOrigin = json_decode_array($source['forward_origin'] ?? null, []);
+
+        $payload = [
+            'text' => $source['text'] ?? null,
+            'caption' => $source['caption'] ?? null,
+            'entities' => $entities !== [] ? $entities : null,
+            'caption_entities' => $captionEntities !== [] ? $captionEntities : null,
+            'content_data' => $contentData !== [] ? $contentData : null,
+            'link_preview_options' => $linkPreview !== [] ? $linkPreview : null,
+            'has_media_spoiler' => !empty($source['has_media_spoiler']),
+            'show_caption_above_media' => !empty($source['show_caption_above_media']),
+            'media_group_id' => !empty($source['media_group_id']) ? (string) $source['media_group_id'] : null,
+            'forward_origin' => $existingOrigin !== [] ? $existingOrigin : $this->forwardOrigin($source),
+        ];
+        if ($contentType === 'text' && ($payload['text'] ?? null) === null) {
+            $payload['text'] = '';
+        }
+
+        return $this->messages->create($toChatId, $uid, $payload, ['content_type' => $contentType]);
+    }
+
+    /** Build a MessageOrigin object for a forwarded message (same shape as the Bot API forward origin). */
+    private function forwardOrigin(array $source): array
+    {
+        $date = (int) (($source['date'] ?? 0) ?: time());
+        if (!empty($source['sender_chat_id'])) {
+            $originChat = $this->ser->findChat((int) $source['sender_chat_id']);
+            if ($originChat && $originChat['type'] === 'channel') {
+                $origin = [
+                    'type' => 'channel',
+                    'date' => $date,
+                    'chat' => $this->ser->chat($originChat),
+                    'message_id' => (int) $source['message_id'],
+                ];
+            } else {
+                $origin = [
+                    'type' => 'chat',
+                    'date' => $date,
+                    'sender_chat' => $originChat ? $this->ser->chat($originChat) : ['id' => (int) $source['sender_chat_id'], 'type' => 'supergroup'],
+                ];
+            }
+            if (!empty($source['author_signature'])) {
+                $origin['author_signature'] = (string) $source['author_signature'];
+            }
+            return $origin;
+        }
+
+        $sender = $this->ser->findUser((int) ($source['sender_id'] ?? 0));
+        if ($sender) {
+            return [
+                'type' => 'user',
+                'date' => $date,
+                'sender_user' => $this->ser->user($sender),
+            ];
+        }
+        return [
+            'type' => 'hidden_user',
+            'date' => $date,
+            'sender_user_name' => 'Telegram User',
+        ];
+    }
 }
